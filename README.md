@@ -50,8 +50,8 @@ ctest --test-dir build --output-on-failure
 
 Key CMake options and targets:
 
-- `BRASSLUA_ENABLE_BRONZE` (default `ON` when top-level): builds `brasslua::bronze` and `brasslua_bronze_bridge_tests`.
-- `BRASSLUA_BUILD_TESTS` (default `ON` when top-level): builds `brasslua_unit_and_oracle_tests`.
+- `BRASSLUA_ENABLE_BRONZE` (default `ON` when top-level): builds `brasslua::bronze` and the `brasslua_bronze_tests` executable (registered in CTest as `brasslua_bronze_bridge_tests`).
+- `BRASSLUA_BUILD_TESTS` (default `ON` when top-level): builds the `brasslua_tests` executable (registered in CTest as `brasslua_unit_and_oracle_tests`).
 - Differential oracle tests (`test_luajit_oracle`) automatically compare output against `lua5.4` and `luajit` when found on `PATH` (skipped otherwise).
 - Benchmarks: `bash benchmarks/run_benchmarks.sh [path/to/brasslua]` compares 16 workloads against `luajit` and `lua5.4`.
 
