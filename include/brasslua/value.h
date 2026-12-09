@@ -8,9 +8,9 @@ extern "C" uint64_t brasslua_rt_box_int64(int64_t v);
 
 namespace brasslua {
 
-// 64-bit NaN-boxed Value encoding, bit-compatible with bronze::Value reference
-// tags ({0xFFF1, 0xFFF2, 0xFFF8, 0xFFFB}) on the shared brass::gc::Heap while
-// supporting Lua 5.4's distinct 64-bit integer and 64-bit float subtypes.
+// 64-bit NaN-boxed Value encoding on brass::gc::Heap. The reference tags
+// ({0xFFF1, 0xFFF2, 0xFFF8, 0xFFFB}) are bronze::Value's, and Lua 5.4's
+// distinct 64-bit integer and 64-bit float subtypes are kept apart.
 enum class Tag : uint16_t {
     Object        = 0xFFF1, // LuaTable*, LuaCoroutine*, or LuaUserdata* (distinguished by host_bits)
     String        = 0xFFF2, // LuaString*

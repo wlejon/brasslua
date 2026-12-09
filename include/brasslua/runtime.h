@@ -16,8 +16,9 @@ class Heap;
 
 namespace brasslua {
 
-// Host bridge hook so bronze (when linked via brasslua_bronze) can intercept
-// global lookups and operations on host objects (bro.*, DOM, <sibling>_api).
+// Host bridge hook: an embedder can resolve globals Lua does not define and
+// handle property reads, writes and calls on its own objects (full userdata
+// it marks as host objects).
 struct HostBridge {
     std::function<uint64_t(std::string_view name)> getGlobal;
     std::function<void(std::string_view name, uint64_t val)> setGlobal;
@@ -106,7 +107,7 @@ public:
     }
     const std::vector<uint64_t>& multiRetVec();
 
-    // Host bridge registration (for bronze / bro integration)
+    // Host bridge registration (see HostBridge)
     void setHostBridge(HostBridge bridge) { host_bridge_ = std::move(bridge); }
     const HostBridge& hostBridge() const noexcept { return host_bridge_; }
 

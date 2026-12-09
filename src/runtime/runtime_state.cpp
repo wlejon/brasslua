@@ -187,7 +187,7 @@ const BrassLuaLayouts& getLayouts() {
 
 brass::gc::HeapConfig makeBrassLuaHeapConfig() {
     brass::gc::HeapConfig cfg;
-    // Matches bronze::Heap reference tags so both runtimes can share one brass::gc::Heap seamlessly!
+    // The NaN-box tags that carry a heap reference (value.h).
     cfg.reference_tags = {
         static_cast<uint16_t>(Tag::Object),
         static_cast<uint16_t>(Tag::String),

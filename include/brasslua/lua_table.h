@@ -131,7 +131,7 @@ struct alignas(8) LuaUserdata {
     uint32_t  flags         = 1u << 31;// Offset 20 (kMetaNonTable)
     LuaTable* metatable     = nullptr; // Offset 24
     const LuaHashEntry* pad_hash_data = kEmptyHashPart; // Offset 32
-    uint32_t  type_tag      = 0;       // host type tag (e.g. bronze::embed bridge)
+    uint32_t  type_tag      = 0;       // host type tag (an embedder's HostBridge objects)
     uint64_t  user_value    = kNilBits;// Lua 5.4 uservalue slot
     void (*finalizer)(void* data, uint32_t type_tag) = nullptr;
 };
