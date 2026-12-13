@@ -101,7 +101,9 @@ LuaNativeFn loadTiered(std::unique_ptr<TieredChunk> chunk, const std::string& en
         // and the rest kept as branches, then is optimized.
         brass::SpecFeedback* feedback = chunk->feedback.get();
         pipeline.set_tier2_front_pass([feedback](brass::Module& copy) {
-            brass::arm_speculation_sites(copy, *feedback);
+            brass::ArmSpeculationOptions arm_opts;
+            arm_opts.cold_slow = [](uint8_t, uint32_t misses, bool /*ran*/) { return misses <= 1; };
+            brass::arm_speculation_sites(copy, *feedback, arm_opts);
         });
         // A guard that failed often enough to drop its code is never armed
         // again.
@@ -215,13 +217,19 @@ bool compileLuaToObjectFile(std::string_view source, const std::string& output_p
     (void)lowerer.lowerChunk(chunk);
 
     if (opts.optimize) {
-        brass::PassPipelineOptions popts = brass::production_pass_pipeline_options();
-        popts.enable_sroa = true;
-        brass::run_pass_pipeline(mod, popts);
+        brass::run_pass_pipeline(mod, optimizedPasses());
     }
 
     brass::object::ModuleCompiler compiler(brass::Target::host());
     compiler.set_enable_mir_opts(false);
+    compiler.set_x64_avx(brass::Target::host().is_x64() && brass::Target::host_has_avx());
+    if (opts.optimize) {
+        compiler.set_enable_trace_layout(true);
+        brass::codegen::SchedOptions sched = compiler.sched_options();
+        sched.enable_post_ra = true;
+        sched.enable_software_pipelining = true;
+        compiler.set_sched_options(sched);
+    }
     brass::object::ObjectFile obj = compiler.compile(mod);
     switch (obj.target.object_format()) {
         case brass::ObjectFormat::COFF: {

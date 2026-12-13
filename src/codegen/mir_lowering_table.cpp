@@ -8,6 +8,25 @@ using brass::Type;
 
 namespace {
 
+constexpr uint8_t kAliasTableHeader = 1;
+constexpr uint8_t kAliasArrayElem = 2;
+constexpr uint8_t kAliasHashElem = 3;
+
+BValue* tagLoad(BValue* v, uint8_t alias_class, bool non_trapping = false) {
+    if (v && v->is_instruction()) {
+        auto* inst = v->defining_instruction();
+        inst->set_alias_class(alias_class);
+        if (non_trapping) inst->set_non_trapping_load(true);
+    }
+    return v;
+}
+
+void tagLastStore(brass::Builder& b, uint8_t alias_class) {
+    if (auto* bb = b.current_block(); bb && bb->tail()) {
+        bb->tail()->set_alias_class(alias_class);
+    }
+}
+
 // A boxed key the hints bet is an inline integer: ends the block with the
 // site, positions at its fast side and gives the key's integer there, the
 // slow side `slow_bb` (null when the key is not such a bet).
@@ -57,9 +76,11 @@ MirValue MirModuleLowerer::lowerIndexLoad(FunctionBuildState& st, const IndexExp
         b.position_at_end(check_bounds_bb);
         BValue* payload_mask = b.build_iconst_i64(static_cast<int64_t>(kPayloadMask));
         BValue* tbl_ptr = b.build_and(tbl_bits, payload_mask);
-        BValue* flags = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags)));
+        BValue* flags = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags))),
+                                kAliasTableHeader, true);
         BValue* no_meta = b.build_eq(flags, b.build_iconst_i32(0));
-        BValue* cap_i32 = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_cap)));
+        BValue* cap_i32 = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_cap))),
+                                  kAliasTableHeader, true);
         BValue* cap_i64 = b.build_zext_i64(cap_i32);
         BValue* zero_idx = b.build_sub(idx_i64, b.build_iconst_i64(1));
         BValue* in_bounds = b.build_ult(zero_idx, cap_i64);
@@ -67,8 +88,9 @@ MirValue MirModuleLowerer::lowerIndexLoad(FunctionBuildState& st, const IndexExp
         b.build_br_if(ok_fast, fast_ld_bb, slow_ld_bb);
 
         b.position_at_end(fast_ld_bb);
-        BValue* arr_ptr = b.build_load(Type::ptr(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_data)));
-        BValue* fast_val = b.build_load_indexed(Type::i64(), arr_ptr, zero_idx, 8);
+        BValue* arr_ptr = tagLoad(b.build_load(Type::ptr(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_data))),
+                                  kAliasTableHeader, true);
+        BValue* fast_val = tagLoad(b.build_load_indexed(Type::i64(), arr_ptr, zero_idx, 8), kAliasArrayElem);
         b.build_br(merge_bb, {fast_val});
 
         b.position_at_end(slow_ld_bb);
@@ -114,9 +136,11 @@ void MirModuleLowerer::lowerIndexStore(FunctionBuildState& st, const IndexExpr& 
         b.position_at_end(check_bounds_bb);
         BValue* payload_mask = b.build_iconst_i64(static_cast<int64_t>(kPayloadMask));
         BValue* tbl_ptr = b.build_and(tbl_bits, payload_mask);
-        BValue* flags = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags)));
+        BValue* flags = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags))),
+                                kAliasTableHeader, true);
         BValue* no_meta = b.build_eq(flags, b.build_iconst_i32(0));
-        BValue* cap_i32 = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_cap)));
+        BValue* cap_i32 = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_cap))),
+                                  kAliasTableHeader, true);
         BValue* cap_i64 = b.build_zext_i64(cap_i32);
         BValue* zero_idx = b.build_sub(idx_i64, b.build_iconst_i64(1));
         BValue* in_bounds = b.build_ult(zero_idx, cap_i64);
@@ -126,8 +150,10 @@ void MirModuleLowerer::lowerIndexStore(FunctionBuildState& st, const IndexExpr& 
         b.build_br_if(ok_fast, fast_st_bb, slow_st_bb);
 
         b.position_at_end(fast_st_bb);
-        BValue* arr_ptr = b.build_load(Type::ptr(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_data)));
+        BValue* arr_ptr = tagLoad(b.build_load(Type::ptr(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, array_data))),
+                                  kAliasTableHeader, true);
         b.build_store_indexed(Type::i64(), arr_ptr, zero_idx, 8, val_bits);
+        tagLastStore(b, kAliasArrayElem);
         b.build_br(merge_bb);
 
         b.position_at_end(slow_st_bb);
@@ -176,26 +202,38 @@ static_assert(kHostKindTable == 0, "the table check reads host_bits == 0 as the 
 // The runtime's linear probing for a constant key (tbl_ptr is the LuaTable*,
 // as an i64): branches to found_bb(entry address) when the hash part holds the
 // key, whatever its value, and to absent_bb at the first empty entry. The
-// load factor is at most 1/2, so an empty entry ends every search (a table
-// with no hash part probes kEmptyHashPart's one).
+// home slot (hash & mask) is peeled straight-line so collision-free tables
+// never enter a probe loop.
 void emitHashFind(FunctionBuildState& st, BValue* tbl_ptr, BValue* key_c, uint32_t hash,
                   BasicBlock* found_bb, BasicBlock* absent_bb) {
     auto& b = st.builder;
-    BValue* hd = b.build_load(Type::i64(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, hash_data)));
-    BValue* mask = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, hash_mask)));
+    BValue* hd = tagLoad(b.build_load(Type::i64(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, hash_data))),
+                         kAliasTableHeader, true);
+    BValue* mask = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, hash_mask))),
+                           kAliasTableHeader, true);
+    BValue* nil_c = b.build_iconst_i64(static_cast<int64_t>(kNilBits));
+    BValue* idx0 = b.build_and(mask, b.build_iconst_i32(static_cast<int32_t>(hash)));
+    BValue* entry0 = b.build_add(hd, b.build_shl(b.build_zext_i64(idx0), b.build_iconst_i64(4)));
+    BValue* key0 = tagLoad(b.build_load(Type::i64(), entry0, 0), kAliasHashElem);
+    BasicBlock* miss0_bb = st.newColdBlock("hfind_miss0");
     BasicBlock* loop_bb = st.newBlock("hfind_loop", {Type::i32()});
-    BasicBlock* other_bb = st.newBlock("hfind_other");
-    BasicBlock* next_bb = st.newBlock("hfind_next");
-    b.build_br(loop_bb, {b.build_and(mask, b.build_iconst_i32(static_cast<int32_t>(hash)))});
+    loop_bb->set_cold();
+    BasicBlock* other_bb = st.newColdBlock("hfind_other");
+    BasicBlock* next_bb = st.newColdBlock("hfind_next");
+    b.build_br_if(b.build_eq(key0, key_c), found_bb, {entry0}, miss0_bb, {});
+
+    b.position_at_end(miss0_bb);
+    b.build_br_if(b.build_eq(key0, nil_c), absent_bb, {}, loop_bb,
+                  {b.build_and(b.build_add(idx0, b.build_iconst_i32(1)), mask)});
 
     b.position_at_end(loop_bb);
     BValue* idx = loop_bb->param(0);
     BValue* entry = b.build_add(hd, b.build_shl(b.build_zext_i64(idx), b.build_iconst_i64(4)));
-    BValue* key = b.build_load(Type::i64(), entry, 0);
+    BValue* key = tagLoad(b.build_load(Type::i64(), entry, 0), kAliasHashElem);
     b.build_br_if(b.build_eq(key, key_c), found_bb, {entry}, other_bb, {});
 
     b.position_at_end(other_bb);
-    b.build_br_if(b.build_eq(key, b.build_iconst_i64(static_cast<int64_t>(kNilBits))), absent_bb, next_bb);
+    b.build_br_if(b.build_eq(key, nil_c), absent_bb, next_bb);
 
     b.position_at_end(next_bb);
     b.build_br(loop_bb, {b.build_and(b.build_add(idx, b.build_iconst_i32(1)), mask)});
@@ -232,13 +270,14 @@ void MirModuleLowerer::emitFieldProbe(FunctionBuildState& st, BValue* obj_bits, 
 
     // A key holding nil is as absent as one not there.
     b.position_at_end(found_bb);
-    BValue* val = b.build_load(Type::i64(), found_bb->param(0), 8);
+    BValue* val = tagLoad(b.build_load(Type::i64(), found_bb->param(0), 8), kAliasHashElem);
     b.build_br_if(b.build_ne(val, nil_c), hit_bb, {val}, absent_bb, {});
 
     // Absent: nil from a table with no __index, a table __index's value, or
     // the runtime's answer (another __index, a coroutine or userdata).
     b.position_at_end(absent_bb);
-    BValue* flags = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags)));
+    BValue* flags = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags))),
+                            kAliasTableHeader, true);
     BValue* zero32 = b.build_iconst_i32(0);
     BValue* has_index = b.build_ne(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaIndex))), zero32);
     BasicBlock* index_bb = through_index ? st.newBlock("fld_index") : miss_bb;
@@ -301,14 +340,16 @@ void MirModuleLowerer::emitFieldSet(FunctionBuildState& st, BValue* obj_bits, ui
         // The key is there: a store, unless it holds nil and __newindex wants the absence.
         b.position_at_end(found_bb);
         BValue* entry = found_bb->param(0);
-        BValue* old_val = b.build_load(Type::i64(), entry, 8);
-        BValue* flags = b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags)));
+        BValue* old_val = tagLoad(b.build_load(Type::i64(), entry, 8), kAliasHashElem);
+        BValue* flags = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags))),
+                                kAliasTableHeader, true);
         BValue* no_newindex = b.build_eq(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaNewIndex))),
                                          b.build_iconst_i32(0));
         BasicBlock* fast_bb = st.newBlock("fld_st_fast");
         b.build_br_if(b.build_or(b.build_ne(old_val, nil_c), no_newindex), fast_bb, slow_bb);
         b.position_at_end(fast_bb);
         b.build_store(Type::i64(), entry, 8, val_bits);
+        tagLastStore(b, kAliasHashElem);
         b.build_br(merge_bb);
     } else {
         b.build_br(slow_bb);

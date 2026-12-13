@@ -95,6 +95,19 @@ void MirModuleLowerer::declareRuntimeExternals() {
     decl("brasslua_rt_idiv_i64");
     decl("brasslua_rt_forprep");
     decl("brasslua_rt_mod_i64");
+
+    // Semantic roles for Brass optimizer (LICM/GVN/GC-safepoint elision).
+    mod_.add_symbol_role("brasslua_rt_fmod", brass::SymbolRole::Pure);
+    mod_.add_symbol_role("brasslua_rt_pow_f64", brass::SymbolRole::Pure);
+    mod_.add_symbol_role("brasslua_rt_table_new", brass::SymbolRole::Allocator);
+    mod_.add_symbol_role("brasslua_rt_closure_new", brass::SymbolRole::Allocator);
+    mod_.add_symbol_role("brasslua_rt_upvalue_new", brass::SymbolRole::Allocator);
+    mod_.add_symbol_role("brasslua_rt_box_int64", brass::SymbolRole::Allocator);
+    mod_.add_symbol_role("brasslua_rt_idiv_i64", brass::SymbolRole::NoCollect);
+    mod_.add_symbol_role("brasslua_rt_mod_i64", brass::SymbolRole::NoCollect);
+    mod_.add_symbol_role("brasslua_rt_set_multiret", brass::SymbolRole::NoCollect);
+    mod_.add_symbol_role("brasslua_rt_get_multiret_count", brass::SymbolRole::NoCollect);
+    mod_.add_symbol_role("brasslua_rt_get_multiret", brass::SymbolRole::NoCollect);
 }
 
 BValue* MirModuleLowerer::emitBox(FunctionBuildState& st, MirValue v) {

@@ -244,16 +244,6 @@ void MirModuleLowerer::lowerNumericFor(FunctionBuildState& st, const NumericForS
                     wrap_bit = step_c > 0 ? b.build_sgt(stop_i, last_safe) : b.build_slt(stop_i, last_safe);
                 }
             }
-            if (wrap == Wrap::Maybe && step_c >= -kGuardStepMax && step_c <= kGuardStepMax) {
-                // The header also asks that i not be before the initial
-                // value: a step that wraps lands within a step of the other
-                // end, before it, unless the loop starts there too. Only a
-                // loop over nearly all the integers does; a small step's
-                // then wraps after some 2^40 iterations, where Lua's would
-                // go on.
-                guard_start = true;
-                wrap = Wrap::Never;
-            }
         } else {
             step_pos = b.build_sgt(step_i, b.build_iconst_i64(0));
             last_safe = b.build_select(step_pos, b.build_sub(b.build_iconst_i64(kMaxInt), step_i),
@@ -296,8 +286,9 @@ void MirModuleLowerer::lowerNumericFor(FunctionBuildState& st, const NumericForS
                     b.build_br_if(past, end_bb, latch_bb);
                 } else {
                     // Branching on the loop-invariant bit first lets brass
-                    // unswitch the check away from the loop that never wraps.
-                    BasicBlock* chk_bb = st.newBlock("for_i_wrap");
+                    // unswitch the check away from the loop that never wraps,
+                    // leaving a pure counted loop for RCV / vectorization.
+                    BasicBlock* chk_bb = st.newColdBlock("for_i_wrap");
                     b.build_br_if(wrap_bit, chk_bb, latch_bb);
                     b.position_at_end(chk_bb);
                     b.build_br_if(past, end_bb, latch_bb);
