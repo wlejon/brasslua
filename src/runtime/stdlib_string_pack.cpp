@@ -339,7 +339,7 @@ uint64_t strUnpack(void*, const uint64_t* args, int64_t nargs) {
 void registerStringPack(RuntimeState& rt, LuaTable* str_tbl) {
     setTableFieldStr(rt, str_tbl, "pack", makeNativeClosure(rt, &strPack, 1));
     setTableFieldStr(rt, str_tbl, "packsize", makeNativeClosure(rt, &strPackSize, 1));
-    setTableFieldStr(rt, str_tbl, "unpack", makeNativeClosure(rt, &strUnpack, 2));
+    setTableFieldStr(rt, str_tbl, "unpack", makeNativeMultiClosure(rt, &strUnpack, 2));
 }
 
 } // namespace brasslua

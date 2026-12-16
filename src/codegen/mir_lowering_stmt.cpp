@@ -5,6 +5,44 @@ namespace brasslua {
 using brass::BasicBlock;
 using brass::Type;
 
+bool MirModuleLowerer::stmtsHaveClose(const std::vector<StmtPtr>& stmts) noexcept {
+    for (const auto& sp : stmts) {
+        if (!sp) continue;
+        bool found = std::visit(
+            [](const auto& s) -> bool {
+                using T = std::decay_t<decltype(s)>;
+                if constexpr (std::is_same_v<T, LocalStmt>) {
+                    for (const auto& v : s.vars) {
+                        if (v.is_close) return true;
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, BlockStmt>) {
+                    return stmtsHaveClose(s.body);
+                } else if constexpr (std::is_same_v<T, IfStmt>) {
+                    for (const auto& br : s.branches) {
+                        if (stmtsHaveClose(br.body)) return true;
+                    }
+                    return stmtsHaveClose(s.else_body);
+                } else if constexpr (std::is_same_v<T, WhileStmt>) {
+                    return stmtsHaveClose(s.body);
+                } else if constexpr (std::is_same_v<T, RepeatStmt>) {
+                    return stmtsHaveClose(s.body);
+                } else if constexpr (std::is_same_v<T, NumericForStmt>) {
+                    return stmtsHaveClose(s.body);
+                } else if constexpr (std::is_same_v<T, GenericForStmt>) {
+                    return s.iter_exprs.size() >= 4 ||
+                           (!s.iter_exprs.empty() && isCallOrVararg(*s.iter_exprs.back())) ||
+                           stmtsHaveClose(s.body);
+                } else {
+                    return false;
+                }
+            },
+            sp->node);
+        if (found) return true;
+    }
+    return false;
+}
+
 void MirModuleLowerer::lowerBlockStmts(FunctionBuildState& st, const std::vector<StmtPtr>& stmts) {
     // Pre-register any ::label:: targets in this block so forward `goto` works
     for (const auto& s : stmts) {
@@ -63,8 +101,28 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                         rhs_mv = MirValue{b.build_iconst_i64(static_cast<int64_t>(kNilBits)), Rep::Boxed};
                     }
                     storeVar(st, vattr.symbol_id, vattr.name, 0, rhs_mv);
+                    if (vattr.is_close) {
+                        b.build_call("brasslua_rt_close_push", Type::void_type(), {emitBox(st, rhs_mv)});
+                    }
                 }
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
+                // Lua 5.4 evaluates LHS table/key subexpressions left-to-right BEFORE
+                // RHS expressions and BEFORE performing any stores.
+                struct PreTarget {
+                    BValue* tbl_bits = nullptr;
+                    MirValue key_mv{};
+                };
+                std::vector<PreTarget> pre_targets(s.targets.size());
+                for (size_t i = 0; i < s.targets.size(); ++i) {
+                    const Expr& tgt = *s.targets[i];
+                    if (const auto* idx = std::get_if<IndexExpr>(&tgt.node)) {
+                        pre_targets[i].tbl_bits = emitBox(st, lowerExpr(st, *idx->table));
+                        pre_targets[i].key_mv = lowerExpr(st, *idx->index);
+                    } else if (const auto* fld = std::get_if<FieldExpr>(&tgt.node)) {
+                        pre_targets[i].tbl_bits = emitBox(st, lowerExpr(st, *fld->table));
+                    }
+                }
+
                 bool expand_last = !s.values.empty() && s.targets.size() > s.values.size() &&
                                    isCallOrVararg(*s.values.back());
                 std::vector<MirValue> rhs_vals;
@@ -94,30 +152,30 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                     }
                 }
 
-                for (size_t i = 0; i < s.targets.size(); ++i) {
+                // Store right-to-left (Lua 5.4 order) using pre-evaluated targets
+                for (size_t k = s.targets.size(); k > 0; --k) {
+                    const size_t i = k - 1;
                     const Expr& tgt = *s.targets[i];
                     if (const auto* id = std::get_if<IdentExpr>(&tgt.node)) {
                         storeVar(st, id->symbol_id, id->name, id->intern_id, final_rhs[i]);
                     } else if (const auto* idx = std::get_if<IndexExpr>(&tgt.node)) {
-                        lowerIndexStore(st, *idx, final_rhs[i]);
+                        emitIndexStoreValues(st, *idx, pre_targets[i].tbl_bits, pre_targets[i].key_mv, final_rhs[i]);
                     } else if (const auto* fld = std::get_if<FieldExpr>(&tgt.node)) {
-                        lowerFieldStore(st, *fld, final_rhs[i]);
+                        uint32_t id = fld->intern_id != 0 ? fld->intern_id : rt_.internString(fld->field);
+                        emitFieldSet(st, pre_targets[i].tbl_bits, id, emitBox(st, final_rhs[i]));
                     }
                 }
             } else if constexpr (std::is_same_v<T, ExprStmt>) {
                 (void)lowerExpr(st, *s.expr);
             } else if constexpr (std::is_same_v<T, BlockStmt>) {
                 pushScope(st);
-                size_t close_mark = st.close_vars.size();
+                BValue* close_mark = stmtsHaveClose(s.body)
+                    ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+                    : nullptr;
                 lowerBlockStmts(st, s.body);
-                if (!st.isTerminated()) {
-                    while (st.close_vars.size() > close_mark) {
-                        BValue* cv = b.build_load(Type::i64(), st.close_vars.back(), 0);
-                        b.build_call("brasslua_rt_close_local", Type::void_type(), {cv});
-                        st.close_vars.pop_back();
-                    }
-                } else {
-                    st.close_vars.resize(close_mark);
+                if (!st.isTerminated() && close_mark) {
+                    b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                 {close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
                 }
                 popScope(st);
             } else if constexpr (std::is_same_v<T, IfStmt>) {
@@ -135,7 +193,14 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
 
                     b.position_at_end(then_bb);
                     pushScope(st);
+                    BValue* close_mark = stmtsHaveClose(br.body)
+                        ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+                        : nullptr;
                     lowerBlockStmts(st, br.body);
+                    if (!st.isTerminated() && close_mark) {
+                        b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                     {close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+                    }
                     popScope(st);
                     if (!st.isTerminated()) {
                         b.build_br(merge_bb);
@@ -144,7 +209,14 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                 }
                 if (!s.else_body.empty()) {
                     pushScope(st);
+                    BValue* close_mark = stmtsHaveClose(s.else_body)
+                        ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+                        : nullptr;
                     lowerBlockStmts(st, s.else_body);
+                    if (!st.isTerminated() && close_mark) {
+                        b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                     {close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+                    }
                     popScope(st);
                     if (!st.isTerminated()) {
                         b.build_br(merge_bb);
@@ -163,9 +235,16 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                 b.build_br_if(cond_bit, body_bb, end_bb);
 
                 b.position_at_end(body_bb);
-                st.loops.push_back(LoopContext{end_bb});
+                BValue* close_mark = stmtsHaveClose(s.body)
+                    ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+                    : nullptr;
+                st.loops.push_back(LoopContext{end_bb, close_mark});
                 pushScope(st);
                 lowerBlockStmts(st, s.body);
+                if (!st.isTerminated() && close_mark) {
+                    b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                 {close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+                }
                 popScope(st);
                 st.loops.pop_back();
                 if (!st.isTerminated()) {
@@ -178,12 +257,19 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
 
                 b.build_br(body_bb);
                 b.position_at_end(body_bb);
-                st.loops.push_back(LoopContext{end_bb});
+                BValue* close_mark = stmtsHaveClose(s.body)
+                    ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+                    : nullptr;
+                st.loops.push_back(LoopContext{end_bb, close_mark});
                 pushScope(st);
                 lowerBlockStmts(st, s.body);
                 if (!st.isTerminated()) {
                     MirValue cond_mv = lowerExpr(st, *s.until_cond);
                     BValue* cond_bit = emitTruthinessBit(st, cond_mv);
+                    if (close_mark) {
+                        b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                     {close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+                    }
                     popScope(st);
                     b.build_br_if(cond_bit, end_bb, body_bb);
                 } else {
@@ -194,27 +280,39 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
             } else if constexpr (std::is_same_v<T, NumericForStmt>) {
                 lowerNumericFor(st, s);
             } else if constexpr (std::is_same_v<T, GenericForStmt>) {
-                // Evaluate iterator triplet: iter_fn, state, ctrl_var
-                BValue* iter_fn = b.build_iconst_i64(static_cast<int64_t>(kNilBits));
-                BValue* state_v = b.build_iconst_i64(static_cast<int64_t>(kNilBits));
-                BValue* ctrl_v = b.build_iconst_i64(static_cast<int64_t>(kNilBits));
-
-                if (!s.iter_exprs.empty()) {
-                    const bool multi = s.iter_exprs.size() == 1 && isCallOrVararg(*s.iter_exprs[0]);
-                    MirValue e0 = multi ? lowerMultiExpr(st, *s.iter_exprs[0]) : lowerExpr(st, *s.iter_exprs[0]);
-                    iter_fn = emitBox(st, e0);
+                // Evaluate iterator quadruplet: iter_fn, state, ctrl_var, closing_val
+                BValue* nil_c = b.build_iconst_i64(static_cast<int64_t>(kNilBits));
+                BValue* iter_vals[4] = {nil_c, nil_c, nil_c, nil_c};
+                const bool expand_last = !s.iter_exprs.empty() && s.iter_exprs.size() < 4 &&
+                                         isCallOrVararg(*s.iter_exprs.back());
+                for (size_t i = 0; i < s.iter_exprs.size(); ++i) {
+                    const bool multi = expand_last && i + 1 == s.iter_exprs.size();
+                    MirValue ev = multi ? lowerMultiExpr(st, *s.iter_exprs[i]) : lowerExpr(st, *s.iter_exprs[i]);
                     if (multi) {
-                        iter_fn = b.build_call("brasslua_rt_get_multiret", Type::i64(), {b.build_iconst_i64(0)});
-                        state_v = b.build_call("brasslua_rt_get_multiret", Type::i64(), {b.build_iconst_i64(1)});
-                        ctrl_v = b.build_call("brasslua_rt_get_multiret", Type::i64(), {b.build_iconst_i64(2)});
-                    } else {
-                        if (s.iter_exprs.size() >= 2) {
-                            state_v = emitBox(st, lowerExpr(st, *s.iter_exprs[1]));
+                        for (size_t j = i; j < 4; ++j) {
+                            iter_vals[j] = b.build_call("brasslua_rt_get_multiret", Type::i64(),
+                                                        {b.build_iconst_i64(static_cast<int64_t>(j - i))});
                         }
-                        if (s.iter_exprs.size() >= 3) {
-                            ctrl_v = emitBox(st, lowerExpr(st, *s.iter_exprs[2]));
-                        }
+                    } else if (i < 4) {
+                        iter_vals[i] = emitBox(st, ev);
                     }
+                }
+                BValue* iter_fn = iter_vals[0];
+                BValue* state_v = iter_vals[1];
+                BValue* ctrl_v = iter_vals[2];
+                BValue* closing_v = iter_vals[3];
+
+                const bool may_have_closing = s.iter_exprs.size() >= 4 || expand_last;
+                BValue* for_close_mark = nullptr;
+                if (may_have_closing) {
+                    for_close_mark = b.build_call("brasslua_rt_close_mark", Type::i64(), {});
+                    BasicBlock* push_bb = st.newColdBlock("gfor_close_push");
+                    BasicBlock* after_push_bb = st.newBlock("gfor_after_push");
+                    b.build_br_if(b.build_ne(closing_v, nil_c), push_bb, after_push_bb);
+                    b.position_at_end(push_bb);
+                    b.build_call("brasslua_rt_close_push", Type::void_type(), {closing_v});
+                    b.build_br(after_push_bb);
+                    b.position_at_end(after_push_bb);
                 }
 
                 BValue* ctrl_slot = st.emitEntrySlots(1);
@@ -228,12 +326,15 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                 b.position_at_end(cond_bb);
                 BValue* cur_ctrl = b.build_load(Type::i64(), ctrl_slot, 0);
                 BValue* next_ctrl = b.build_call("brasslua_rt_call_2", Type::i64(), {iter_fn, state_v, cur_ctrl});
-                BValue* is_nil = b.build_eq(next_ctrl, b.build_iconst_i64(static_cast<int64_t>(kNilBits)));
+                BValue* is_nil = b.build_eq(next_ctrl, nil_c);
                 b.build_br_if(is_nil, end_bb, body_bb);
 
                 b.position_at_end(body_bb);
                 b.build_store(Type::i64(), ctrl_slot, 0, next_ctrl);
-                st.loops.push_back(LoopContext{end_bb});
+                BValue* body_close_mark = stmtsHaveClose(s.body)
+                    ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+                    : nullptr;
+                st.loops.push_back(LoopContext{end_bb, body_close_mark});
                 pushScope(st);
                 for (size_t i = 0; i < s.var_names.size(); ++i) {
                     uint32_t sym_id = i < s.var_symbol_ids.size() ? s.var_symbol_ids[i] : 0;
@@ -246,12 +347,24 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                     storeVar(st, sym_id, s.var_names[i], 0, MirValue{mv, Rep::Boxed});
                 }
                 lowerBlockStmts(st, s.body);
+                if (!st.isTerminated() && body_close_mark) {
+                    b.build_call("brasslua_rt_close_to", Type::void_type(), {body_close_mark, nil_c});
+                }
                 popScope(st);
                 st.loops.pop_back();
                 if (!st.isTerminated()) {
                     b.build_br(cond_bb);
                 }
                 b.position_at_end(end_bb);
+                if (for_close_mark) {
+                    BasicBlock* close_bb = st.newColdBlock("gfor_close_end");
+                    BasicBlock* done_bb = st.newBlock("gfor_done");
+                    b.build_br_if(b.build_ne(closing_v, nil_c), close_bb, done_bb);
+                    b.position_at_end(close_bb);
+                    b.build_call("brasslua_rt_close_to", Type::void_type(), {for_close_mark, nil_c});
+                    b.build_br(done_bb);
+                    b.position_at_end(done_bb);
+                }
             } else if constexpr (std::is_same_v<T, FuncDefStmt>) {
                 std::string debug_name = (s.path.size() == 1 && s.method.empty()) ? s.path[0] : "";
                 if (s.is_local && !debug_name.empty()) {
@@ -313,12 +426,15 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                     return;
                 }
 
-                for (auto it = st.close_vars.rbegin(); it != st.close_vars.rend(); ++it) {
-                    BValue* cv = b.build_load(Type::i64(), *it, 0);
-                    b.build_call("brasslua_rt_close_local", Type::void_type(), {cv});
-                }
+                auto emitFnClose = [&]() {
+                    if (st.fn_close_mark) {
+                        b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                     {st.fn_close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+                    }
+                };
 
                 if (s.values.empty()) {
+                    emitFnClose();
                     BValue* zero = b.build_iconst_i64(0);
                     b.build_call("brasslua_rt_set_multiret", Type::void_type(), {zero, zero});
                     b.build_ret(b.build_iconst_i64(static_cast<int64_t>(kNilBits)));
@@ -326,10 +442,11 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                 }
 
                 // Tail call or vararg (`return f(...)`, `return obj:m(...)`, `return ...`):
-                // forward multi-return buffer untouched
+                // forward multi-return buffer untouched (close_to preserves multiret!)
                 if (s.values.size() == 1 && isCallOrVararg(*s.values[0])) {
                     MirValue mv = lowerMultiExpr(st, *s.values[0]);
                     BValue* boxed = emitBox(st, mv);
+                    emitFnClose();
                     b.build_ret(boxed);
                     return;
                 }
@@ -337,6 +454,7 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                 if (s.values.size() == 1) {
                     MirValue mv = lowerExpr(st, *s.values[0]);
                     BValue* boxed = emitBox(st, mv);
+                    emitFnClose();
                     // One value: whatever a call before it left in the multiret
                     // buffer is not this function's result.
                     auto slot = reinterpret_cast<intptr_t>(rt_.multiRetModeSlot());
@@ -357,6 +475,7 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                     (void)lowerMultiExpr(st, *s.values.back());
                     BValue* r0 = b.build_call("brasslua_rt_prepend_multiret", Type::i64(),
                                               {ret_buf, b.build_iconst_i64(static_cast<int64_t>(fixed_count))});
+                    emitFnClose();
                     b.build_ret(r0);
                     return;
                 }
@@ -371,9 +490,15 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                 }
                 b.build_call("brasslua_rt_set_multiret", Type::void_type(),
                              {ret_buf, b.build_iconst_i64(static_cast<int64_t>(s.values.size()))});
+                emitFnClose();
                 b.build_ret(r0);
             } else if constexpr (std::is_same_v<T, BreakStmt>) {
                 if (!st.loops.empty()) {
+                    if (st.loops.back().close_mark) {
+                        b.build_call("brasslua_rt_close_to", Type::void_type(),
+                                     {st.loops.back().close_mark,
+                                      b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+                    }
                     b.build_br(st.loops.back().break_block);
                 }
             } else if constexpr (std::is_same_v<T, GotoStmt>) {
@@ -386,6 +511,9 @@ void MirModuleLowerer::lowerStmt(FunctionBuildState& st, const Stmt& stmt) {
                     b.build_br(it->second);
                 }
             } else if constexpr (std::is_same_v<T, LabelStmt>) {
+                if (!st.defined_labels.insert(s.label).second) {
+                    throw std::runtime_error("label '" + s.label + "' already defined");
+                }
                 BasicBlock* lbb = nullptr;
                 auto it = st.label_blocks.find(s.label);
                 if (it == st.label_blocks.end()) {

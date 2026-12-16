@@ -47,6 +47,7 @@ void MirModuleLowerer::declareRuntimeExternals() {
 
     decl("brasslua_rt_box_int64");
     decl("brasslua_rt_concat");
+    decl("brasslua_rt_len");
     decl("brasslua_rt_obj_len");
 
     decl("brasslua_rt_closure_new");
@@ -54,6 +55,9 @@ void MirModuleLowerer::declareRuntimeExternals() {
     decl("brasslua_rt_upvalue_get");
     decl("brasslua_rt_upvalue_set");
     decl("brasslua_rt_close_local");
+    decl("brasslua_rt_close_mark");
+    decl("brasslua_rt_close_push");
+    decl("brasslua_rt_close_to");
 
     decl("brasslua_rt_call");
     decl("brasslua_rt_call_0");
@@ -311,7 +315,6 @@ LocalVarInfo MirModuleLowerer::defineLocal(FunctionBuildState& st, uint32_t symb
             info.slot_ptr = b.build_call("brasslua_rt_upvalue_new", Type::ptr(), {nil_c});
         } else {
             info.slot_ptr = st.emitEntrySlots(1);
-            st.close_vars.push_back(info.slot_ptr);
         }
     } else {
         info.rep = rep;
@@ -514,8 +517,21 @@ CompiledFuncSig MirModuleLowerer::compileFuncBody(FunctionBuildState* parent_st,
                 [&](const auto& e) {
                     using T = std::decay_t<decltype(e)>;
                     if constexpr (std::is_same_v<T, UnaryExpr>) {
+                        if (e.op != UnOp::Not && e.operand->inferred_type != InferredType::Int64 &&
+                            e.operand->inferred_type != InferredType::Float64) {
+                            has_external_calls = true;
+                        }
                         self_e(self_e, *e.operand);
                     } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                        if (e.op != BinOp::And && e.op != BinOp::Or) {
+                            auto isPrim = [](InferredType t) {
+                                return t == InferredType::Int64 || t == InferredType::Float64 ||
+                                       t == InferredType::Bool || t == InferredType::Nil;
+                            };
+                            if (!isPrim(e.lhs->inferred_type) || !isPrim(e.rhs->inferred_type)) {
+                                has_external_calls = true;
+                            }
+                        }
                         self_e(self_e, *e.lhs);
                         self_e(self_e, *e.rhs);
                     } else if constexpr (std::is_same_v<T, TableExpr>) {
@@ -524,9 +540,11 @@ CompiledFuncSig MirModuleLowerer::compileFuncBody(FunctionBuildState* parent_st,
                             if (f.value) self_e(self_e, *f.value);
                         }
                     } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                        has_external_calls = true;
                         self_e(self_e, *e.table);
                         self_e(self_e, *e.index);
                     } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                        has_external_calls = true;
                         self_e(self_e, *e.table);
                     } else if constexpr (std::is_same_v<T, CallExpr>) {
                         has_external_calls = true;
@@ -653,11 +671,19 @@ CompiledFuncSig MirModuleLowerer::compileFuncBody(FunctionBuildState* parent_st,
         storeVar(bst, psym, pname, 0, MirValue{raw_arg, Rep::Boxed});
     }
 
+    if (stmtsHaveClose(fbody.body)) {
+        bst.fn_close_mark = bst.builder.build_call("brasslua_rt_close_mark", Type::i64(), {});
+    }
     lowerBlockStmts(bst, fbody.body);
+    for (const auto& [lname, _] : bst.label_blocks) {
+        if (bst.defined_labels.find(lname) == bst.defined_labels.end()) {
+            throw std::runtime_error("no visible label '" + lname + "' for <goto>");
+        }
+    }
     if (!bst.isTerminated()) {
-        for (auto it = bst.close_vars.rbegin(); it != bst.close_vars.rend(); ++it) {
-            BValue* cv = bst.builder.build_load(Type::i64(), *it, 0);
-            bst.builder.build_call("brasslua_rt_close_local", Type::void_type(), {cv});
+        if (bst.fn_close_mark) {
+            BValue* nil_c = bst.builder.build_iconst_i64(static_cast<int64_t>(kNilBits));
+            bst.builder.build_call("brasslua_rt_close_to", Type::void_type(), {bst.fn_close_mark, nil_c});
         }
         BValue* zero = bst.builder.build_iconst_i64(0);
         bst.builder.build_call("brasslua_rt_set_multiret", Type::void_type(), {zero, zero});
@@ -684,11 +710,19 @@ std::string MirModuleLowerer::lowerChunk(const Chunk& chunk) {
     bst.args_ptr_arg = bst.builder.add_param(Type::ptr());
     bst.nargs_arg = bst.builder.add_param(Type::i64());
 
+    if (stmtsHaveClose(chunk.body)) {
+        bst.fn_close_mark = bst.builder.build_call("brasslua_rt_close_mark", Type::i64(), {});
+    }
     lowerBlockStmts(bst, chunk.body);
+    for (const auto& [lname, _] : bst.label_blocks) {
+        if (bst.defined_labels.find(lname) == bst.defined_labels.end()) {
+            throw std::runtime_error("no visible label '" + lname + "' for <goto>");
+        }
+    }
     if (!bst.isTerminated()) {
-        for (auto it = bst.close_vars.rbegin(); it != bst.close_vars.rend(); ++it) {
-            BValue* cv = bst.builder.build_load(Type::i64(), *it, 0);
-            bst.builder.build_call("brasslua_rt_close_local", Type::void_type(), {cv});
+        if (bst.fn_close_mark) {
+            BValue* nil_c = bst.builder.build_iconst_i64(static_cast<int64_t>(kNilBits));
+            bst.builder.build_call("brasslua_rt_close_to", Type::void_type(), {bst.fn_close_mark, nil_c});
         }
         BValue* zero = bst.builder.build_iconst_i64(0);
         bst.builder.build_call("brasslua_rt_set_multiret", Type::void_type(), {zero, zero});

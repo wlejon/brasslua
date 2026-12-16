@@ -129,6 +129,7 @@ uint64_t rawTableGet(RuntimeState& rt, LuaTable* tbl, uint64_t key_bits) {
     if (!tbl) return kNilBits;
     Value k(key_bits);
     if (k.isNil()) return kNilBits;
+    if (k.isFloat() && std::isnan(k.asDouble())) return kNilBits;
 
     if (k.isString()) {
         key_bits = rt.internKey(key_bits, false);
@@ -273,7 +274,7 @@ void recomputeMetatableFlags(RuntimeState& rt, LuaTable* tbl) {
         return;
     }
     uint32_t mt_flags = getOrComputeMetatableFlags(rt, tbl->metatable);
-    tbl->flags = (tbl->flags & kMetaGcArmed) | (mt_flags & kMetaTableFlagsMask);
+    tbl->flags = (tbl->flags & kMetaGcArmed) | kMetaHasMetatable | (mt_flags & kMetaTableFlagsMask);
     if (mt_flags & kMetaGc) {
         armTableFinalizerIfNeeded(rt, tbl);
     }
@@ -311,6 +312,17 @@ bool tryCoerceToDouble(Value v, double& out) noexcept {
             out = n.isInteger() ? static_cast<double>(n.asInt64()) : n.asDouble();
             return true;
         }
+    }
+    return false;
+}
+
+bool tryNumberToInt64(Value v, int64_t& out) noexcept {
+    if (v.isInteger()) {
+        out = v.asInt64();
+        return true;
+    }
+    if (v.isFloat()) {
+        return tryConvertFloatToExactInt64(v.asDouble(), out);
     }
     return false;
 }
@@ -376,8 +388,16 @@ std::string valueToStdString(RuntimeState& rt, Value v) {
     if (v.isTable() || v.isFullUserdata()) {
         Value mm = lookupMetamethod(rt, v, "__tostring");
         if (!mm.isNil()) {
-            uint64_t res = brasslua_rt_call_1(mm.rawBits(), v.rawBits());
-            return valueToStdString(rt, Value(res));
+            Value res(brasslua_rt_call_1(mm.rawBits(), v.rawBits()));
+            if (res.isString()) {
+                auto* s = static_cast<const LuaString*>(res.asPointer());
+                return s ? std::string(s->data, s->length) : std::string();
+            }
+            if (res.isNumeric()) {
+                char buf[kNumberBufSize];
+                return std::string(buf, numberToChars(res, buf));
+            }
+            throw LuaRuntimeError("'__tostring' must return a string");
         }
         if (v.isFullUserdata() && rt.hostBridge().toString) {
             std::string hs = rt.hostBridge().toString(v.rawBits());
@@ -417,6 +437,11 @@ std::string valueToStdString(RuntimeState& rt, Value v) {
 }
 
 Value makeNativeClosure(RuntimeState& rt, LuaNativeFn fn, uint32_t arity) {
+    LuaClosure* cl = rt.allocClosure(fn, nullptr, 0, arity | kClosureSingleRet);
+    return Value::fromFunction(cl);
+}
+
+Value makeNativeMultiClosure(RuntimeState& rt, LuaNativeFn fn, uint32_t arity) {
     LuaClosure* cl = rt.allocClosure(fn, nullptr, 0, arity);
     return Value::fromFunction(cl);
 }
@@ -515,7 +540,7 @@ uint64_t brasslua_rt_rawset(uint64_t table, uint64_t key, uint64_t val) {
 uint64_t brasslua_rt_table_get(uint64_t table, uint64_t key) {
     auto& rt = RuntimeState::current();
     Value cur(table);
-    for (int depth = 0; depth < 32; ++depth) {
+    for (int depth = 0; depth < 2000; ++depth) {
         if (rt.hostBridge().isHostObject && rt.hostBridge().isHostObject(cur.rawBits())) {
             if (Value(key).isString() && rt.hostBridge().getProperty) {
                 return rt.hostBridge().getProperty(cur.rawBits(), valueToStringView(rt, Value(key)));
@@ -527,14 +552,12 @@ uint64_t brasslua_rt_table_get(uint64_t table, uint64_t key) {
         if (cur.isTable()) {
             auto* tbl = static_cast<LuaTable*>(cur.asPointer());
             uint64_t v = rawTableGet(rt, tbl, key);
-            if (!Value(v).isNil() || (tbl->flags & kMetaIndex) == 0) {
+            if (!Value(v).isNil() || !tbl->metatable) {
                 return v;
             }
-            Value idx_mm = Value::nil();
-            if (tbl->metatable) {
-                getOrComputeMetatableFlags(rt, tbl->metatable);
-                idx_mm = Value(tbl->metatable->cached_index_mm);
-            }
+            uint32_t mt_flags = getOrComputeMetatableFlags(rt, tbl->metatable);
+            if ((mt_flags & kMetaIndex) == 0) return kNilBits;
+            Value idx_mm(tbl->metatable->cached_index_mm);
             if (idx_mm.isNil()) return kNilBits;
             if (idx_mm.isFunction()) {
                 return brasslua_rt_call_2(idx_mm.rawBits(), cur.rawBits(), key);
@@ -549,13 +572,13 @@ uint64_t brasslua_rt_table_get(uint64_t table, uint64_t key) {
         }
         cur = idx_mm;
     }
-    return kNilBits;
+    throw LuaRuntimeError("'__index' chain too long; possible loop");
 }
 
 uint64_t brasslua_rt_table_set(uint64_t table, uint64_t key, uint64_t val) {
     auto& rt = RuntimeState::current();
     Value cur(table);
-    for (int depth = 0; depth < 32; ++depth) {
+    for (int depth = 0; depth < 2000; ++depth) {
         if (rt.hostBridge().isHostObject && rt.hostBridge().isHostObject(cur.rawBits())) {
             if (Value(key).isString() && rt.hostBridge().setProperty) {
                 rt.hostBridge().setProperty(cur.rawBits(), valueToStringView(rt, Value(key)), val);
@@ -568,7 +591,7 @@ uint64_t brasslua_rt_table_set(uint64_t table, uint64_t key, uint64_t val) {
         }
         if (cur.isTable()) {
             auto* tbl = static_cast<LuaTable*>(cur.asPointer());
-            if ((tbl->flags & kMetaNewIndex) != 0) {
+            if (tbl->metatable && (getOrComputeMetatableFlags(rt, tbl->metatable) & kMetaNewIndex) != 0) {
                 uint64_t existing = rawTableGet(rt, tbl, key);
                 if (Value(existing).isNil()) {
                     Value ni_mm = lookupMetamethod(rt, cur, "__newindex");
@@ -596,7 +619,7 @@ uint64_t brasslua_rt_table_set(uint64_t table, uint64_t key, uint64_t val) {
         }
         throwTypeError(rt, cur, "index");
     }
-    return table;
+    throw LuaRuntimeError("'__newindex' chain too long; possible loop");
 }
 
 uint64_t brasslua_rt_table_get_int(uint64_t table, int64_t idx) {
@@ -605,10 +628,10 @@ uint64_t brasslua_rt_table_get_int(uint64_t table, int64_t idx) {
         auto* tbl = static_cast<LuaTable*>(tv.asPointer());
         if (idx >= 1 && static_cast<uint64_t>(idx) <= tbl->array_cap) {
             uint64_t v = tbl->array_data[idx - 1];
-            if (!Value(v).isNil() || (tbl->flags & kMetaIndex) == 0) {
+            if (!Value(v).isNil() || !tbl->metatable) {
                 return v;
             }
-        } else if ((tbl->flags & kMetaIndex) == 0) {
+        } else if (!tbl->metatable) {
             uint64_t k = Value::fromInt64(idx).rawBits();
             return hashTableGet(tbl, k, hashLuaKey(k));
         }
@@ -620,24 +643,26 @@ uint64_t brasslua_rt_table_set_int(uint64_t table, int64_t idx, uint64_t val) {
     Value tv(table);
     if (tv.isTable()) {
         auto* tbl = static_cast<LuaTable*>(tv.asPointer());
-        if ((tbl->flags & kMetaNewIndex) == 0 && idx >= 1 && idx <= (1LL << 26)) {
+        if (!tbl->metatable && idx >= 1 && idx <= (1LL << 26)) {
             uint32_t u_idx = static_cast<uint32_t>(idx);
             auto& rt = RuntimeState::current();
-            if (u_idx > tbl->array_cap) {
+            if (u_idx > tbl->array_cap && (u_idx <= tbl->array_cap * 2 + 64 || u_idx <= 4096)) {
                 rt.ensureTableArrayCapacity(tbl, u_idx);
             }
-            tbl->array_data[u_idx - 1] = val;
-            if (!Value(val).isNil()) {
-                if (u_idx > tbl->array_len) {
-                    tbl->array_len = u_idx;
+            if (u_idx <= tbl->array_cap) {
+                tbl->array_data[u_idx - 1] = val;
+                if (!Value(val).isNil()) {
+                    if (u_idx > tbl->array_len) {
+                        tbl->array_len = u_idx;
+                    }
+                    rt.heap().write_barrier(reinterpret_cast<uintptr_t>(tbl), val);
+                } else if (u_idx == tbl->array_len) {
+                    while (tbl->array_len > 0 && Value(tbl->array_data[tbl->array_len - 1]).isNil()) {
+                        --tbl->array_len;
+                    }
                 }
-                rt.heap().write_barrier(reinterpret_cast<uintptr_t>(tbl), val);
-            } else if (u_idx == tbl->array_len) {
-                while (tbl->array_len > 0 && Value(tbl->array_data[tbl->array_len - 1]).isNil()) {
-                    --tbl->array_len;
-                }
+                return table;
             }
-            return table;
         }
     }
     return brasslua_rt_table_set(table, Value::fromInt64(idx).rawBits(), val);
@@ -649,20 +674,19 @@ uint64_t brasslua_rt_table_get_field(uint64_t table, uint64_t key) {
         auto* tbl = static_cast<LuaTable*>(tv.asPointer());
         const uint32_t hash = static_cast<const LuaString*>(Value(key).asPointer())->hash;
         uint64_t own = hashTableGet(tbl, key, hash);
-        if (!Value(own).isNil() || (tbl->flags & kMetaIndex) == 0) {
+        if (!Value(own).isNil() || !tbl->metatable) {
             return own;
         }
         // Fast single-hop metatable table __index (standard Lua OOP `Class.__index = Class`)
-        if (tbl->metatable) {
-            auto& rt = RuntimeState::current();
-            getOrComputeMetatableFlags(rt, tbl->metatable);
-            Value idx_mm(tbl->metatable->cached_index_mm);
-            if (idx_mm.isTable()) {
-                auto* idx_tbl = static_cast<LuaTable*>(idx_mm.asPointer());
-                uint64_t v = hashTableGet(idx_tbl, key, hash);
-                if (!Value(v).isNil() || (idx_tbl->flags & kMetaIndex) == 0) {
-                    return v;
-                }
+        auto& rt = RuntimeState::current();
+        uint32_t mt_flags = getOrComputeMetatableFlags(rt, tbl->metatable);
+        if ((mt_flags & kMetaIndex) == 0) return kNilBits;
+        Value idx_mm(tbl->metatable->cached_index_mm);
+        if (idx_mm.isTable()) {
+            auto* idx_tbl = static_cast<LuaTable*>(idx_mm.asPointer());
+            uint64_t v = hashTableGet(idx_tbl, key, hash);
+            if (!Value(v).isNil() || !idx_tbl->metatable) {
+                return v;
             }
         }
     }
@@ -686,12 +710,18 @@ int64_t brasslua_rt_table_len(uint64_t table) {
     Value tv(table);
     if (!tv.isTable()) return 0;
     auto* tbl = static_cast<LuaTable*>(tv.asPointer());
-    if ((tbl->flags & kMetaLen) != 0) {
+    if (tbl->metatable) {
         auto& rt = RuntimeState::current();
-        Value mm = lookupMetamethod(rt, tv, "__len");
-        if (!mm.isNil()) {
-            uint64_t res = brasslua_rt_call_1(mm.rawBits(), table);
-            return Value(res).asInt64();
+        if ((getOrComputeMetatableFlags(rt, tbl->metatable) & kMetaLen) != 0) {
+            Value mm = lookupMetamethod(rt, tv, "__len");
+            if (!mm.isNil()) {
+                uint64_t res = brasslua_rt_call_2(mm.rawBits(), table, table);
+                int64_t out = 0;
+                if (!tryNumberToInt64(Value(res), out)) {
+                    throw LuaRuntimeError("object length is not an integer");
+                }
+                return out;
+            }
         }
     }
     return rawTableLength(tbl);
@@ -742,8 +772,11 @@ uint64_t brasslua_rt_next(uint64_t table, uint64_t key, uint64_t* out_val) {
     }
 
     if (tbl->hash_cap > 0) {
+        if (kv.isFloat() && std::isnan(kv.asDouble())) {
+            throw LuaRuntimeError("invalid key to 'next'");
+        }
         uint64_t norm_k = kv.isString() ? rt.internKey(key, false) : normalizeKey(rt, key);
-        if (norm_k == kNilBits) return kNilBits;
+        if (norm_k == kNilBits) throw LuaRuntimeError("invalid key to 'next'");
         const uint32_t mask = tbl->hash_cap - 1;
         uint32_t h = hashLuaKey(norm_k) & mask;
         const bool is_boxed_i64 = Value(norm_k).isBoxedInt64();
@@ -758,7 +791,7 @@ uint64_t brasslua_rt_next(uint64_t table, uint64_t key, uint64_t* out_val) {
             h = (h + 1) & mask;
         }
     }
-    return kNilBits;
+    throw LuaRuntimeError("invalid key to 'next'");
 }
 
 } // extern "C"

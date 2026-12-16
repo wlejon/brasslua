@@ -109,6 +109,9 @@ private:
             }
             case TokenKind::KwBreak:
                 advance();
+                if (loop_depth_ == 0) {
+                    throw std::runtime_error("break outside loop at line " + std::to_string(loc.line));
+                }
                 return std::make_unique<Stmt>(BreakStmt{}, loc);
             case TokenKind::KwGoto: {
                 advance();
@@ -203,7 +206,9 @@ private:
         WhileStmt stmt;
         stmt.condition = parseExpr();
         expect(TokenKind::KwDo, "expected 'do' after 'while' condition");
+        ++loop_depth_;
         stmt.body = parseBlockBody();
+        --loop_depth_;
         expect(TokenKind::KwEnd, "expected 'end' to close 'while' loop");
         return std::make_unique<Stmt>(std::move(stmt), loc);
     }
@@ -212,7 +217,9 @@ private:
         SourceLoc loc = peek().loc;
         expect(TokenKind::KwRepeat, "expected 'repeat'");
         RepeatStmt stmt;
+        ++loop_depth_;
         stmt.body = parseBlockBody();
+        --loop_depth_;
         expect(TokenKind::KwUntil, "expected 'until' to close 'repeat' loop");
         stmt.until_cond = parseExpr();
         return std::make_unique<Stmt>(std::move(stmt), loc);
@@ -233,7 +240,9 @@ private:
                 stmt.step = parseExpr();
             }
             expect(TokenKind::KwDo, "expected 'do' in numeric 'for' loop");
+            ++loop_depth_;
             stmt.body = parseBlockBody();
+            --loop_depth_;
             expect(TokenKind::KwEnd, "expected 'end' to close numeric 'for' loop");
             return std::make_unique<Stmt>(std::move(stmt), loc);
         }
@@ -247,7 +256,9 @@ private:
         expect(TokenKind::KwIn, "expected 'in' in generic 'for' loop");
         stmt.iter_exprs = parseExprList();
         expect(TokenKind::KwDo, "expected 'do' in generic 'for' loop");
+        ++loop_depth_;
         stmt.body = parseBlockBody();
+        --loop_depth_;
         expect(TokenKind::KwEnd, "expected 'end' to close generic 'for' loop");
         return std::make_unique<Stmt>(std::move(stmt), loc);
     }
@@ -291,7 +302,10 @@ private:
             }
         }
         expect(TokenKind::RParen, "expected ')' after function parameters");
+        int saved_loop_depth = loop_depth_;
+        loop_depth_ = 0;
         fn.body = parseBlockBody();
+        loop_depth_ = saved_loop_depth;
         expect(TokenKind::KwEnd, "expected 'end' to close function body");
         return fn;
     }
@@ -644,6 +658,7 @@ private:
     std::vector<Token> tokens_;
     std::string_view source_name_;
     size_t pos_ = 0;
+    int loop_depth_ = 0;
 };
 
 } // namespace

@@ -318,12 +318,12 @@ uint64_t ioFlush(void*, const uint64_t*, int64_t) {
 void registerTableStdlib(RuntimeState& rt) {
     LuaTable* tbl_lib = rt.allocTable(0, 8);
     setTableFieldStr(rt, tbl_lib, "concat", makeNativeClosure(rt, &tblConcat, 1));
-    setTableFieldStr(rt, tbl_lib, "insert", makeNativeClosure(rt, &tblInsert, 2));
+    setTableFieldStr(rt, tbl_lib, "insert", makeNativeMultiClosure(rt, &tblInsert, 2));
     setTableFieldStr(rt, tbl_lib, "move", makeNativeClosure(rt, &tblMove, 4));
     setTableFieldStr(rt, tbl_lib, "pack", makeNativeClosure(rt, &tblPack, 0));
     setTableFieldStr(rt, tbl_lib, "remove", makeNativeClosure(rt, &tblRemove, 1));
-    setTableFieldStr(rt, tbl_lib, "sort", makeNativeClosure(rt, &tblSort, 1));
-    setTableFieldStr(rt, tbl_lib, "unpack", makeNativeClosure(rt, &tblUnpack, 1));
+    setTableFieldStr(rt, tbl_lib, "sort", makeNativeMultiClosure(rt, &tblSort, 1));
+    setTableFieldStr(rt, tbl_lib, "unpack", makeNativeMultiClosure(rt, &tblUnpack, 1));
     rt.setGlobal("table", Value::fromTable(tbl_lib));
 }
 
@@ -333,7 +333,7 @@ void registerIoStdlib(RuntimeState& rt) {
     LuaTable* stdout_tbl = rt.allocTable(0, 4);
     LuaTable* stderr_tbl = rt.allocTable(0, 4);
     auto writer = [&](LuaNativeFn fn, LuaTable* file) {
-        LuaClosure* cl = rt.allocClosure(fn, nullptr, 1, 0, true);
+        LuaClosure* cl = rt.allocClosure(fn, nullptr, 1, kClosureSingleRet, true);
         cl->upvalues[0]->value = Value::fromTable(file).rawBits();
         return Value::fromFunction(cl);
     };

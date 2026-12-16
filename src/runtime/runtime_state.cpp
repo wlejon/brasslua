@@ -73,7 +73,9 @@ void traceLuaTable(uintptr_t payload, size_t /*payload_bytes*/, brass::gc::Trace
             LuaHashEntry& entry = tbl->hash_data[i];
             if (entry.key == kNilBits || entry.key == kTombstoneBits) continue;
             if (entry.val == kNilBits) {
-                entry.key = kTombstoneBits;
+                if (Value(entry.key).isGcPointer()) {
+                    t.visit_weak(&entry.key, kTombstoneBits);
+                }
                 continue;
             }
             const bool k_weak = weak_k && isCollectableWeakObject(entry.key);
@@ -306,6 +308,7 @@ struct RuntimeState::Impl {
     }
 
     std::vector<RuntimeState::RootedValues*> rooted_values;
+    std::vector<uint64_t> close_stack;
     LuaTable* env_table = nullptr;
     std::unordered_map<std::string, uint64_t> builtins; // registerBuiltin
     LuaTable* string_metatable = nullptr;
@@ -339,6 +342,7 @@ struct RuntimeState::Impl {
         for (RuntimeState::RootedValues* r : rooted_values) {
             for (uint64_t& v : r->values) t.visit(&v);
         }
+        for (uint64_t& v : close_stack) t.visit(&v);
         for (auto& [name, bits] : builtins) t.visit(&bits);
         if (rt.multiret_mode_ == 1) {
             t.visit(&rt.single_ret_);
@@ -378,6 +382,11 @@ struct RuntimeState::Impl {
 
     // Visits every word of [lo, hi) that may be a reference to an old object
     // (young objects move, so a word that cannot be updated never names one).
+    // Conservative stack scanning reads across stack variable padding/redzones
+    // inserted by AddressSanitizer, so disable ASan instrumentation here only.
+#if defined(__clang__) || defined(__GNUC__)
+    __attribute__((noinline, no_sanitize("address")))
+#endif
     void scanWords(brass::gc::Tracer& t, uintptr_t lo, uintptr_t hi) {
         const uint64_t raw_tag = active_heap->raw_address_tag();
         for (uintptr_t p = (lo + 7) & ~uintptr_t{7}; p + sizeof(uint64_t) <= hi; p += sizeof(uint64_t)) {
@@ -518,6 +527,7 @@ void RuntimeState::reset() {
     impl_->string_metatable = nullptr;
     impl_->running_coroutine = nullptr;
     impl_->main_thread = nullptr;
+    impl_->close_stack.clear();
     multiret_.clear();
     single_ret_ = kNilBits;
     multiret_mode_ = 0;
@@ -678,8 +688,25 @@ void RuntimeState::ensureTableArrayCapacity(LuaTable* tbl, uint32_t min_cap) {
     for (uint32_t i = tbl->array_cap; i < new_cap; ++i) {
         new_arr[i] = kNilBits;
     }
+    const uint32_t old_cap = tbl->array_cap;
     tbl->array_data = new_arr;
     tbl->array_cap = new_cap;
+    if (tbl->hash_cap != 0 && tbl->hash_data) {
+        for (uint32_t i = 0; i < tbl->hash_cap; ++i) {
+            LuaHashEntry& e = tbl->hash_data[i];
+            if (e.key == kNilBits || e.key == kTombstoneBits || e.val == kNilBits) continue;
+            Value kv(e.key);
+            if (!kv.isInteger()) continue;
+            const int64_t iv = kv.asInt64();
+            if (iv > static_cast<int64_t>(old_cap) && iv <= static_cast<int64_t>(new_cap)) {
+                const uint32_t u = static_cast<uint32_t>(iv);
+                new_arr[u - 1] = e.val;
+                if (u > tbl->array_len) tbl->array_len = u;
+                e.key = kTombstoneBits;
+                e.val = kNilBits;
+            }
+        }
+    }
 }
 
 void RuntimeState::ensureTableHashCapacity(LuaTable* tbl, uint32_t min_entries) {
@@ -893,6 +920,10 @@ LuaCoroutine* getRunningCoroutine(RuntimeState& rt) noexcept {
 
 void setRunningCoroutine(RuntimeState& rt, LuaCoroutine* co) noexcept {
     rt.impl()->running_coroutine = co;
+}
+
+std::vector<uint64_t>& getCloseStack(RuntimeState& rt) noexcept {
+    return rt.impl()->close_stack;
 }
 
 LuaCoroutine* getMainThread(RuntimeState& rt) {

@@ -281,15 +281,21 @@ Token Lexer::readNumber(SourceLoc start_loc) {
         is_hex = true;
         advance();
         advance();
+        size_t digits = 0;
         while (isHexDigitChar(peek())) {
             advance();
+            ++digits;
         }
         if (peek() == '.') {
             is_float = true;
             advance();
             while (isHexDigitChar(peek())) {
                 advance();
+                ++digits;
             }
+        }
+        if (digits == 0) {
+            throw std::runtime_error("malformed hexadecimal number at line " + std::to_string(start_loc.line));
         }
         if (peek() == 'p' || peek() == 'P') {
             is_float = true;
@@ -297,8 +303,13 @@ Token Lexer::readNumber(SourceLoc start_loc) {
             if (peek() == '+' || peek() == '-') {
                 advance();
             }
+            size_t exp_digits = 0;
             while (isDigitChar(peek())) {
                 advance();
+                ++exp_digits;
+            }
+            if (exp_digits == 0) {
+                throw std::runtime_error("malformed hexadecimal exponent at line " + std::to_string(start_loc.line));
             }
         }
     } else {
@@ -318,8 +329,13 @@ Token Lexer::readNumber(SourceLoc start_loc) {
             if (peek() == '+' || peek() == '-') {
                 advance();
             }
+            size_t exp_digits = 0;
             while (isDigitChar(peek())) {
                 advance();
+                ++exp_digits;
+            }
+            if (exp_digits == 0) {
+                throw std::runtime_error("malformed number exponent at line " + std::to_string(start_loc.line));
             }
         }
     }
@@ -353,9 +369,12 @@ Token Lexer::readNumber(SourceLoc start_loc) {
 
     char* end_ptr = nullptr;
     double dv = std::strtod(raw.c_str(), &end_ptr);
+    if (end_ptr != raw.c_str() + raw.size()) {
+        throw std::runtime_error("malformed number near '" + raw + "' at line " + std::to_string(start_loc.line));
+    }
     tok.kind = TokenKind::FloatLiteral;
     tok.float_val = dv;
-    tok.int_val = static_cast<int64_t>(dv);
+    tok.int_val = 0;
     return tok;
 }
 
@@ -424,15 +443,18 @@ Token Lexer::readShortString(SourceLoc start_loc, char quote) {
                     if (!isHexDigitChar(peek())) {
                         throw std::runtime_error("hexadecimal digit expected in \\u{xxx}");
                     }
-                    uint32_t cp = 0;
+                    uint64_t cp = 0;
                     while (isHexDigitChar(peek())) {
-                        cp = (cp << 4) | static_cast<uint32_t>(hexVal(advance()));
+                        cp = (cp << 4) | static_cast<uint64_t>(hexVal(advance()));
+                        if (cp > 0x7FFFFFFFULL) {
+                            throw std::runtime_error("UTF-8 value too large");
+                        }
                     }
                     if (peek() != '}') {
                         throw std::runtime_error("missing '}' in \\u{xxx} escape");
                     }
                     advance(); // '}'
-                    appendUtf8Codepoint(value, cp);
+                    appendUtf8Codepoint(value, static_cast<uint32_t>(cp));
                     break;
                 }
                 default: {

@@ -30,6 +30,7 @@ bool matchClass(int c, int cl) noexcept {
         case 'u': res = std::isupper(c); break;
         case 'w': res = std::isalnum(c); break;
         case 'x': res = std::isxdigit(c); break;
+        case 'z': res = (c == 0); break;
         default: return cl == c;
     }
     if (std::isupper(cl)) res = !res;

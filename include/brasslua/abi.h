@@ -29,6 +29,7 @@ void     brasslua_rt_set_global(uint32_t intern_id, uint64_t val);
 // ---- Strings, Boxing & Interning ----
 uint64_t brasslua_rt_box_int64(int64_t v);
 uint64_t brasslua_rt_concat(uint64_t a, uint64_t b);
+uint64_t brasslua_rt_len(uint64_t v);
 int64_t  brasslua_rt_obj_len(uint64_t v);
 
 // ---- Closures, Upvalues & To-Be-Closed Locals ----
@@ -37,6 +38,9 @@ void*    brasslua_rt_upvalue_new(uint64_t initial_val);
 uint64_t brasslua_rt_upvalue_get(void* closure_or_upval, uint32_t idx);
 void     brasslua_rt_upvalue_set(void* closure_or_upval, uint32_t idx, uint64_t val);
 void     brasslua_rt_close_local(uint64_t val);
+int64_t  brasslua_rt_close_mark(void);
+void     brasslua_rt_close_push(uint64_t val);
+void     brasslua_rt_close_to(int64_t mark, uint64_t err_val);
 
 // ---- Dynamic Calls, Method Calls & Multi-Return Buffer ----
 uint64_t brasslua_rt_call(uint64_t callee, const uint64_t* args, int64_t nargs);

@@ -149,13 +149,20 @@ void MirModuleLowerer::lowerNumericFor(FunctionBuildState& st, const NumericForS
         b.position_at_end(end_bb);
     };
     auto lowerBody = [&](Rep rep, MirValue var) {
-        st.loops.push_back(LoopContext{end_bb});
+        BValue* close_mark = stmtsHaveClose(s.body)
+            ? b.build_call("brasslua_rt_close_mark", Type::i64(), {})
+            : nullptr;
+        st.loops.push_back(LoopContext{end_bb, close_mark});
         pushScope(st);
         // A body that assigns the variable something else boxes it.
         const Rep var_rep = repForInferredType(s.var_type) == rep ? rep : Rep::Boxed;
         defineLocal(st, s.var_symbol_id, var_rep, s.var_is_captured);
         storeVar(st, s.var_symbol_id, s.var_name, 0, var);
         lowerBlockStmts(st, s.body);
+        if (!st.isTerminated() && close_mark) {
+            b.build_call("brasslua_rt_close_to", Type::void_type(),
+                         {close_mark, b.build_iconst_i64(static_cast<int64_t>(kNilBits))});
+        }
         popScope(st);
         st.loops.pop_back();
     };

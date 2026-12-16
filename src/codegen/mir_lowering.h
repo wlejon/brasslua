@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace brasslua {
@@ -62,6 +63,7 @@ struct CompiledFuncSig {
 
 struct LoopContext {
     brass::BasicBlock* break_block = nullptr;
+    brass::Value* close_mark = nullptr;
 };
 
 struct FunctionBuildState {
@@ -83,7 +85,8 @@ struct FunctionBuildState {
     std::vector<std::unordered_map<uint32_t, LocalVarInfo>> scopes;
     std::vector<LoopContext> loops;
     std::unordered_map<std::string, brass::BasicBlock*> label_blocks;
-    std::vector<brass::Value*> close_vars;
+    std::unordered_set<std::string> defined_labels;
+    brass::Value* fn_close_mark = nullptr;
     std::string self_func_name;
     uint32_t self_func_symbol_id = 0;
     uint32_t vararg_offset = 0;
@@ -212,9 +215,12 @@ public:
     // A table element or field may hold anything (the hints bet on a key
     // being an integer, not on what is stored).
     MirValue lowerIndexLoad(FunctionBuildState& st, const IndexExpr& idx_expr);
+    void emitIndexStoreValues(FunctionBuildState& st, const IndexExpr& idx_expr, brass::Value* tbl_bits,
+                              MirValue key_mv, MirValue rhs);
     void lowerIndexStore(FunctionBuildState& st, const IndexExpr& idx_expr, MirValue rhs);
     MirValue lowerFieldLoad(FunctionBuildState& st, const FieldExpr& fld_expr);
     void lowerFieldStore(FunctionBuildState& st, const FieldExpr& fld_expr, MirValue rhs);
+    static bool stmtsHaveClose(const std::vector<StmtPtr>& stmts) noexcept;
 
     // Field access at a constant string key (mir_lowering_table.cpp). The
     // key is an interned string: its Value bits are a constant of the

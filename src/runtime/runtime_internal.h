@@ -39,6 +39,7 @@ enum MetaFlag : uint32_t {
     kMetaGcArmed    = 1u << 27,
     kMetaProtected  = 1u << 28,
     kMetaCacheValid = 1u << 29,
+    kMetaHasMetatable = 1u << 30,
     kMetaNonTable   = 1u << 31,
     kMetaTableFlagsMask = (1u << 27) - 1u,
 };
@@ -57,8 +58,11 @@ inline uint32_t hashLuaKey(uint64_t key_bits) noexcept {
 
 struct LuaRuntimeError : public std::runtime_error {
     Value error_value;
-    explicit LuaRuntimeError(std::string msg, Value v = Value::nil())
-        : std::runtime_error(std::move(msg)), error_value(v) {}
+    bool has_error_value = false;
+    explicit LuaRuntimeError(std::string msg)
+        : std::runtime_error(std::move(msg)), error_value(Value::nil()), has_error_value(false) {}
+    LuaRuntimeError(std::string msg, Value v)
+        : std::runtime_error(std::move(msg)), error_value(v), has_error_value(true) {}
 };
 
 // Internal runtime helpers shared across runtime_*.cpp and stdlib_*.cpp
@@ -93,6 +97,9 @@ bool stringToNumber(std::string_view s, Value& out) noexcept;
 bool stringToIntegerInBase(std::string_view s, int base, int64_t& out) noexcept;
 bool tryCoerceToDouble(Value v, double& out) noexcept;
 bool tryCoerceToInt64(Value v, int64_t& out) noexcept;
+bool tryNumberToInt64(Value v, int64_t& out) noexcept;
+std::vector<uint64_t>& getCloseStack(RuntimeState& rt) noexcept;
+void closeStackTo(RuntimeState& rt, size_t mark, uint64_t err_val);
 // luaG_typeerror: "attempt to <op> a <type> value", a table's or
 // userdata's __name its type.
 [[noreturn]] void throwTypeError(RuntimeState& rt, Value v, const char* op);
@@ -106,7 +113,10 @@ size_t numberToChars(Value v, char* buf) noexcept;
 std::string valueToStdString(RuntimeState& rt, Value v);
 std::string_view valueToStringView(RuntimeState& rt, Value v);
 
+inline constexpr uint32_t kClosureSingleRet = 1u << 31;
+
 Value makeNativeClosure(RuntimeState& rt, LuaNativeFn fn, uint32_t arity = 0);
+Value makeNativeMultiClosure(RuntimeState& rt, LuaNativeFn fn, uint32_t arity = 0);
 void setTableFieldStr(RuntimeState& rt, LuaTable* tbl, std::string_view key, Value val);
 
 // Multi-return helper: sets multiret buffer `[r0, r1, ...]` and returns `r0`

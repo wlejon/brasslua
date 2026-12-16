@@ -392,7 +392,7 @@ uint64_t findAux(const uint64_t* args, int64_t nargs, bool find) {
     std::string_view s = a.checkString(1, nb_s);
     std::string_view p = a.checkString(2, nb_p);
     const size_t init = posRelatI(a.optInteger(3, 1), s.size()) - 1;
-    if (init > s.size()) return kNilBits; // starts after the string's end
+    if (init > s.size()) return returnValues(rt, &kNilBits, 1); // starts after the string's end
     if (find && (a.at(4).isTruthy() || patternHasNoSpecials(p))) {
         const size_t pos = s.find(p, init);
         if (pos != std::string_view::npos) {
@@ -400,7 +400,7 @@ uint64_t findAux(const uint64_t* args, int64_t nargs, bool find) {
                                      Value::fromInt64(static_cast<int64_t>(pos + p.size())).rawBits()};
             return returnValues(rt, res, 2);
         }
-        return kNilBits;
+        return returnValues(rt, &kNilBits, 1);
     }
     const bool anchor = !p.empty() && p[0] == '^';
     if (anchor) p.remove_prefix(1);
@@ -420,7 +420,7 @@ uint64_t findAux(const uint64_t* args, int64_t nargs, bool find) {
             return returnValues(rt, out, n);
         }
     } while (s1++ < ms.subjectEnd() && !anchor);
-    return kNilBits;
+    return returnValues(rt, &kNilBits, 1);
 }
 
 uint64_t strFind(void*, const uint64_t* args, int64_t nargs) {
@@ -585,15 +585,15 @@ void registerStringPack(RuntimeState& rt, LuaTable* str_tbl);
 
 void registerStringStdlib(RuntimeState& rt) {
     LuaTable* str_tbl = rt.allocTable(0, 32);
-    setTableFieldStr(rt, str_tbl, "byte", makeNativeClosure(rt, &strByte, 1));
+    setTableFieldStr(rt, str_tbl, "byte", makeNativeMultiClosure(rt, &strByte, 1));
     setTableFieldStr(rt, str_tbl, "char", makeNativeClosure(rt, &strChar, 0));
-    setTableFieldStr(rt, str_tbl, "find", makeNativeClosure(rt, &strFind, 2));
+    setTableFieldStr(rt, str_tbl, "find", makeNativeMultiClosure(rt, &strFind, 2));
     setTableFieldStr(rt, str_tbl, "format", makeNativeClosure(rt, &strFormat, 1));
     setTableFieldStr(rt, str_tbl, "gmatch", makeNativeClosure(rt, &strGmatch, 2));
-    setTableFieldStr(rt, str_tbl, "gsub", makeNativeClosure(rt, &strGsub, 3));
+    setTableFieldStr(rt, str_tbl, "gsub", makeNativeMultiClosure(rt, &strGsub, 3));
     setTableFieldStr(rt, str_tbl, "len", makeNativeClosure(rt, &strLen, 1));
     setTableFieldStr(rt, str_tbl, "lower", makeNativeClosure(rt, &strLower, 1));
-    setTableFieldStr(rt, str_tbl, "match", makeNativeClosure(rt, &strMatch, 2));
+    setTableFieldStr(rt, str_tbl, "match", makeNativeMultiClosure(rt, &strMatch, 2));
     setTableFieldStr(rt, str_tbl, "rep", makeNativeClosure(rt, &strRep, 2));
     setTableFieldStr(rt, str_tbl, "reverse", makeNativeClosure(rt, &strReverse, 1));
     setTableFieldStr(rt, str_tbl, "sub", makeNativeClosure(rt, &strSub, 2));

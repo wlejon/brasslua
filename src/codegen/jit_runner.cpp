@@ -30,9 +30,11 @@ namespace {
     X(brasslua_rt_table_get_int) X(brasslua_rt_table_set_int) X(brasslua_rt_table_get_field)             \
     X(brasslua_rt_table_set_field) X(brasslua_rt_table_append_multiret) X(brasslua_rt_table_len)         \
     X(brasslua_rt_rawget) X(brasslua_rt_rawset) X(brasslua_rt_next) X(brasslua_rt_get_global)            \
-    X(brasslua_rt_set_global) X(brasslua_rt_box_int64) X(brasslua_rt_concat) X(brasslua_rt_obj_len)      \
+    X(brasslua_rt_set_global) X(brasslua_rt_box_int64) X(brasslua_rt_concat) X(brasslua_rt_len)           \
+    X(brasslua_rt_obj_len)                                                                                \
     X(brasslua_rt_closure_new) X(brasslua_rt_upvalue_new) X(brasslua_rt_upvalue_get)                     \
-    X(brasslua_rt_upvalue_set) X(brasslua_rt_close_local) X(brasslua_rt_call) X(brasslua_rt_call_0)      \
+    X(brasslua_rt_upvalue_set) X(brasslua_rt_close_local) X(brasslua_rt_close_mark)                       \
+    X(brasslua_rt_close_push) X(brasslua_rt_close_to) X(brasslua_rt_call) X(brasslua_rt_call_0)          \
     X(brasslua_rt_call_1) X(brasslua_rt_call_2) X(brasslua_rt_call_3) X(brasslua_rt_call_4)              \
     X(brasslua_rt_call_multiret) X(brasslua_rt_call_method) X(brasslua_rt_call_method_multiret)          \
     X(brasslua_rt_set_multiret) X(brasslua_rt_prepend_multiret) X(brasslua_rt_set_vararg_multiret)       \
@@ -151,6 +153,7 @@ ExecutionResult evalLuaSource(std::string_view source, const ExecutionOptions& o
                               const uint64_t* args, size_t nargs) {
     ExecutionResult result;
     auto& rt = RuntimeState::current();
+    const size_t close_mark = getCloseStack(rt).size();
     try {
         LuaNativeFn entry_fn = compileLuaChunk(source, opts);
         rt.clearMultiRet();
@@ -167,9 +170,24 @@ ExecutionResult evalLuaSource(std::string_view source, const ExecutionOptions& o
             result.return_values.push_back(result.return_value);
         }
         return result;
-    } catch (const std::exception& e) {
+    } catch (const LuaRuntimeError& e) {
+        try {
+            uint64_t eb = e.has_error_value ? e.error_value.rawBits() : rt.makeStringValue(e.what());
+            closeStackTo(rt, close_mark, eb);
+            result.error_message = e.what();
+        } catch (const std::exception& ce) {
+            result.error_message = ce.what();
+        }
         result.success = false;
-        result.error_message = e.what();
+        return result;
+    } catch (const std::exception& e) {
+        try {
+            closeStackTo(rt, close_mark, rt.makeStringValue(e.what()));
+            result.error_message = e.what();
+        } catch (const std::exception& ce) {
+            result.error_message = ce.what();
+        }
+        result.success = false;
         return result;
     }
 }

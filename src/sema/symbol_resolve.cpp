@@ -217,7 +217,7 @@ private:
         if (auto* id = std::get_if<IdentExpr>(&expr.node);
             id && id->name != "_ENV" && !isVisible(id->name) && isVisible("_ENV")) {
             std::string name = std::move(id->name);
-            expr.node = FieldExpr{std::make_unique<Expr>(IdentExpr{"_ENV"}, expr.loc), std::move(name)};
+            expr.node.emplace<FieldExpr>(std::make_unique<Expr>(IdentExpr{"_ENV"}, expr.loc), std::move(name));
         }
         std::visit(
             [&](auto& e) {

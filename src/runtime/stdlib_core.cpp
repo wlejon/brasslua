@@ -33,6 +33,7 @@ struct CoroutineContext {
     std::vector<uint64_t> transfer_vals;
     std::string error_msg;
     Value error_val = Value::nil();
+    bool has_error_val = false;
     bool error_occurred = false;
     // Set by coroutine.close: the suspended yield the coroutine resumes in
     // throws CoroutineUnwind instead of returning.
@@ -61,14 +62,31 @@ void traceCoroutineContext(void* ctx_ptr, void* tracer_ptr) {
 void coroutineEntry(void* arg) {
     auto* ctx = static_cast<CoroutineContext*>(arg);
     auto& rt = RuntimeState::current();
+    const size_t close_mark = getCloseStack(rt).size();
+    auto closeOnError = [&](uint64_t err_bits) -> uint64_t {
+        try {
+            closeStackTo(rt, close_mark, err_bits);
+            return err_bits;
+        } catch (const LuaRuntimeError& ce) {
+            ctx->error_msg = ce.what();
+            ctx->error_val = ce.error_value;
+            ctx->has_error_val = ce.has_error_value;
+            return ce.has_error_value ? ce.error_value.rawBits() : rt.makeStringValue(ce.what());
+        } catch (const std::exception& ce) {
+            ctx->error_msg = ce.what();
+            ctx->error_val = Value::nil();
+            ctx->has_error_val = false;
+            return rt.makeStringValue(ce.what());
+        }
+    };
     try {
         uint64_t stack_args[8];
-        std::vector<uint64_t> heap_args;
+        RuntimeState::RootedValues heap_args(rt);
         size_t n = ctx->transfer_vals.size();
         uint64_t* init_ptr = stack_args;
         if (n > 8) {
-            heap_args.assign(ctx->transfer_vals.begin(), ctx->transfer_vals.end());
-            init_ptr = heap_args.data();
+            heap_args.values.assign(ctx->transfer_vals.begin(), ctx->transfer_vals.end());
+            init_ptr = heap_args.values.data();
         } else {
             for (size_t i = 0; i < n; ++i) stack_args[i] = ctx->transfer_vals[i];
         }
@@ -84,16 +102,35 @@ void coroutineEntry(void* arg) {
         }
     } catch (const CoroutineUnwind&) {
         ctx->transfer_vals.clear();
+        try {
+            closeStackTo(rt, close_mark, kNilBits);
+        } catch (const LuaRuntimeError& e) {
+            ctx->error_occurred = true;
+            ctx->error_msg = e.what();
+            ctx->error_val = e.error_value;
+            ctx->has_error_val = e.has_error_value;
+        } catch (const std::exception& e) {
+            ctx->error_occurred = true;
+            ctx->error_msg = e.what();
+            ctx->has_error_val = false;
+        }
     } catch (const LuaRuntimeError& e) {
         ctx->error_occurred = true;
         ctx->error_msg = e.what();
         ctx->error_val = e.error_value;
+        ctx->has_error_val = e.has_error_value;
+        uint64_t eb = e.has_error_value ? e.error_value.rawBits() : rt.makeStringValue(e.what());
+        (void)closeOnError(eb);
     } catch (const std::exception& e) {
         ctx->error_occurred = true;
         ctx->error_msg = e.what();
+        ctx->has_error_val = false;
+        (void)closeOnError(rt.makeStringValue(e.what()));
     } catch (...) {
         ctx->error_occurred = true;
         ctx->error_msg = "unknown error in coroutine";
+        ctx->has_error_val = false;
+        (void)closeOnError(rt.makeStringValue(ctx->error_msg));
     }
     ctx->coroutine()->status = CoroutineStatus::Dead;
 }
@@ -180,7 +217,10 @@ uint64_t luaType(void* /*cl*/, const uint64_t* args, int64_t nargs) {
 
 uint64_t luaToString(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
-    Value v = nargs > 0 ? Value(args[0]) : Value::nil();
+    if (nargs < 1) {
+        throw LuaRuntimeError("bad argument #1 to 'tostring' (value expected)");
+    }
+    Value v(args[0]);
     if (v.isString()) return v.rawBits();
     return rt.makeStringValue(valueToStdString(rt, v));
 }
@@ -213,13 +253,12 @@ uint64_t luaAssert(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
     Value cond = nargs > 0 ? Value(args[0]) : Value::nil();
     if (!cond.isTruthy()) {
-        std::string msg = "assertion failed!";
-        Value err_val = Value::nil();
-        if (nargs >= 2 && !Value(args[1]).isNil()) {
-            err_val = Value(args[1]);
-            msg = valueToStdString(rt, err_val);
+        if (nargs >= 2) {
+            Value err_val(args[1]);
+            std::string msg = err_val.isNil() ? "assertion failed!" : valueToStdString(rt, err_val);
+            throw LuaRuntimeError(msg, err_val);
         }
-        throw LuaRuntimeError(msg, err_val);
+        throw LuaRuntimeError("assertion failed!");
     }
     std::vector<uint64_t> ret(args, args + nargs);
     return returnMulti(rt, ret);
@@ -231,11 +270,23 @@ uint64_t luaError(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     throw LuaRuntimeError(valueToStdString(rt, err_val), err_val);
 }
 
+uint64_t closeAfterError(RuntimeState& rt, size_t close_mark, uint64_t err_bits) {
+    try {
+        closeStackTo(rt, close_mark, err_bits);
+        return err_bits;
+    } catch (const LuaRuntimeError& ce) {
+        return ce.has_error_value ? ce.error_value.rawBits() : rt.makeStringValue(ce.what());
+    } catch (const std::exception& ce) {
+        return rt.makeStringValue(ce.what());
+    }
+}
+
 uint64_t luaPcall(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
     if (nargs < 1) {
         return returnMulti(rt, {Value::fromBool(false).rawBits(), rt.makeStringValue("value expected")});
     }
+    const size_t close_mark = getCloseStack(rt).size();
     try {
         (void)brasslua_rt_call(args[0], nargs > 1 ? args + 1 : nullptr, nargs - 1);
         std::vector<uint64_t> ret;
@@ -247,10 +298,12 @@ uint64_t luaPcall(void* /*cl*/, const uint64_t* args, int64_t nargs) {
         }
         return returnMulti(rt, ret);
     } catch (const LuaRuntimeError& e) {
-        uint64_t err_bits = !e.error_value.isNil() ? e.error_value.rawBits() : rt.makeStringValue(e.what());
+        uint64_t err_bits = e.has_error_value ? e.error_value.rawBits() : rt.makeStringValue(e.what());
+        err_bits = closeAfterError(rt, close_mark, err_bits);
         return returnMulti(rt, {Value::fromBool(false).rawBits(), err_bits});
     } catch (const std::exception& e) {
-        return returnMulti(rt, {Value::fromBool(false).rawBits(), rt.makeStringValue(e.what())});
+        uint64_t err_bits = closeAfterError(rt, close_mark, rt.makeStringValue(e.what()));
+        return returnMulti(rt, {Value::fromBool(false).rawBits(), err_bits});
     }
 }
 
@@ -261,6 +314,18 @@ uint64_t luaXpcall(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     }
     uint64_t fn = args[0];
     uint64_t msgh = args[1];
+    const size_t close_mark = getCloseStack(rt).size();
+    auto runHandler = [&](uint64_t err_bits) -> uint64_t {
+        err_bits = closeAfterError(rt, close_mark, err_bits);
+        try {
+            uint64_t handled = brasslua_rt_call_1(msgh, err_bits);
+            return returnMulti(rt, {Value::fromBool(false).rawBits(), handled});
+        } catch (const CoroutineUnwind&) {
+            throw;
+        } catch (...) {
+            return returnMulti(rt, {Value::fromBool(false).rawBits(), rt.makeStringValue("error in error handling")});
+        }
+    };
     try {
         (void)brasslua_rt_call(fn, nargs > 2 ? args + 2 : nullptr, nargs - 2);
         std::vector<uint64_t> ret;
@@ -272,21 +337,10 @@ uint64_t luaXpcall(void* /*cl*/, const uint64_t* args, int64_t nargs) {
         }
         return returnMulti(rt, ret);
     } catch (const LuaRuntimeError& e) {
-        uint64_t err_bits = !e.error_value.isNil() ? e.error_value.rawBits() : rt.makeStringValue(e.what());
-        try {
-            uint64_t handled = brasslua_rt_call_1(msgh, err_bits);
-            return returnMulti(rt, {Value::fromBool(false).rawBits(), handled});
-        } catch (...) {
-            return returnMulti(rt, {Value::fromBool(false).rawBits(), rt.makeStringValue("error in error handling")});
-        }
+        uint64_t err_bits = e.has_error_value ? e.error_value.rawBits() : rt.makeStringValue(e.what());
+        return runHandler(err_bits);
     } catch (const std::exception& e) {
-        uint64_t err_bits = rt.makeStringValue(e.what());
-        try {
-            uint64_t handled = brasslua_rt_call_1(msgh, err_bits);
-            return returnMulti(rt, {Value::fromBool(false).rawBits(), handled});
-        } catch (...) {
-            return returnMulti(rt, {Value::fromBool(false).rawBits(), rt.makeStringValue("error in error handling")});
-        }
+        return runHandler(rt.makeStringValue(e.what()));
     }
 }
 
@@ -310,12 +364,17 @@ uint64_t luaSelect(void* /*cl*/, const uint64_t* args, int64_t nargs) {
 }
 
 uint64_t luaRawget(void* /*cl*/, const uint64_t* args, int64_t nargs) {
-    if (nargs < 2) return kNilBits;
+    Args a(args, nargs, "rawget");
+    if (!a.at(1).isTable()) a.typeError(1, "table");
+    a.checkAny(2);
     return brasslua_rt_rawget(args[0], args[1]);
 }
 
 uint64_t luaRawset(void* /*cl*/, const uint64_t* args, int64_t nargs) {
-    if (nargs < 3) return kNilBits;
+    Args a(args, nargs, "rawset");
+    if (!a.at(1).isTable()) a.typeError(1, "table");
+    a.checkAny(2);
+    a.checkAny(3);
     return brasslua_rt_rawset(args[0], args[1], args[2]);
 }
 
@@ -399,7 +458,7 @@ uint64_t luaSetmetatable(void* /*cl*/, const uint64_t* args, int64_t nargs) {
         auto* mt = static_cast<LuaTable*>(mt_val.asPointer());
         tbl->metatable = mt;
         uint32_t mt_flags = getOrComputeMetatableFlags(rt, mt);
-        tbl->flags = (tbl->flags & kMetaGcArmed) | (mt_flags & kMetaTableFlagsMask);
+        tbl->flags = (tbl->flags & kMetaGcArmed) | kMetaHasMetatable | (mt_flags & kMetaTableFlagsMask);
         if ((mt_flags & kMetaGc) != 0) {
             armTableFinalizerIfNeeded(rt, tbl);
         }
@@ -412,7 +471,8 @@ uint64_t luaSetmetatable(void* /*cl*/, const uint64_t* args, int64_t nargs) {
 
 uint64_t luaNext(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
-    if (nargs < 1 || !Value(args[0]).isTable()) return kNilBits;
+    Args a(args, nargs, "next");
+    if (!a.at(1).isTable()) a.typeError(1, "table");
     uint64_t key = nargs >= 2 ? args[1] : kNilBits;
     uint64_t val = kNilBits;
     uint64_t next_key = brasslua_rt_next(args[0], key, &val);
@@ -437,7 +497,7 @@ uint64_t luaPairs(void* /*cl*/, const uint64_t* args, int64_t nargs) {
 uint64_t luaIpairsIter(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
     if (nargs < 2) return kNilBits;
-    int64_t idx = Value(args[1]).asInt64() + 1;
+    int64_t idx = static_cast<int64_t>(static_cast<uint64_t>(Value(args[1]).asInt64()) + 1ULL);
     uint64_t v = brasslua_rt_table_get_int(args[0], idx);
     if (Value(v).isNil()) {
         return returnMulti(rt, {kNilBits});
@@ -448,7 +508,7 @@ uint64_t luaIpairsIter(void* /*cl*/, const uint64_t* args, int64_t nargs) {
 uint64_t luaIpairs(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
     if (nargs < 1) return kNilBits;
-    Value iter_fn = makeNativeClosure(rt, &luaIpairsIter, 2);
+    Value iter_fn = makeNativeMultiClosure(rt, &luaIpairsIter, 2);
     return returnMulti(rt, {iter_fn.rawBits(), args[0], Value::fromInt64(0).rawBits()});
 }
 
@@ -507,7 +567,8 @@ uint64_t luaLoad(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     } catch (const std::exception& e) {
         return returnMulti(rt, {kNilBits, rt.makeStringValue(e.what())});
     }
-    return Value::fromFunction(rt.allocClosure(entry, nullptr, 0, 0)).rawBits();
+    uint64_t fn_bits = Value::fromFunction(rt.allocClosure(entry, nullptr, 0, 0)).rawBits();
+    return returnMulti(rt, {fn_bits});
 }
 
 uint64_t luaDofile(void* /*cl*/, const uint64_t* args, int64_t nargs) {
@@ -577,6 +638,7 @@ uint64_t luaCoroIsYieldable(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     auto& rt = RuntimeState::current();
     if (nargs >= 1 && Value(args[0]).isCoroutine()) {
         auto* co = static_cast<LuaCoroutine*>(Value(args[0]).asPointer());
+        if (co == getMainThread(rt)) return Value::fromBool(false).rawBits();
         return Value::fromBool(co != nullptr && co->status != CoroutineStatus::Dead).rawBits();
     }
     return Value::fromBool(getRunningCoroutine(rt) != nullptr).rawBits();
@@ -598,8 +660,9 @@ uint64_t luaCoroResume(void* /*cl*/, const uint64_t* args, int64_t nargs) {
 
     if (ctx->error_occurred) {
         ctx->error_occurred = false;
-        uint64_t err_bits = !ctx->error_val.isNil() ? ctx->error_val.rawBits() : rt.makeStringValue(ctx->error_msg);
+        uint64_t err_bits = ctx->has_error_val ? ctx->error_val.rawBits() : rt.makeStringValue(ctx->error_msg);
         ctx->error_val = Value::nil();
+        ctx->has_error_val = false;
         return returnMulti(rt, {Value::fromBool(false).rawBits(), err_bits});
     }
     size_t tsize = ctx->transfer_vals.size();
@@ -660,9 +723,13 @@ uint64_t luaCoroWrapCaller(void* cl_ptr, const uint64_t* args, int64_t nargs) {
     if (ctx->error_occurred) {
         ctx->error_occurred = false;
         Value ev = ctx->error_val;
+        bool had = ctx->has_error_val;
         ctx->error_val = Value::nil();
-        std::string msg = !ev.isNil() ? valueToStdString(rt, ev) : ctx->error_msg;
-        throw LuaRuntimeError(msg, ev);
+        ctx->has_error_val = false;
+        if (had) {
+            throw LuaRuntimeError(valueToStdString(rt, ev), ev);
+        }
+        throw LuaRuntimeError(ctx->error_msg);
     }
     size_t tsize = ctx->transfer_vals.size();
     uint64_t r0 = tsize > 0 ? ctx->transfer_vals[0] : kNilBits;
@@ -705,50 +772,52 @@ uint64_t luaCoroClose(void* /*cl*/, const uint64_t* args, int64_t nargs) {
         if (ctx->error_occurred) {
             ctx->error_occurred = false;
             uint64_t err_bits =
-                !ctx->error_val.isNil() ? ctx->error_val.rawBits() : rt.makeStringValue(ctx->error_msg);
+                ctx->has_error_val ? ctx->error_val.rawBits() : rt.makeStringValue(ctx->error_msg);
             ctx->error_val = Value::nil();
+            ctx->has_error_val = false;
             return returnMulti(rt, {Value::fromBool(false).rawBits(), err_bits});
         }
     }
-    return Value::fromBool(true).rawBits();
+    uint64_t ok_bits = Value::fromBool(true).rawBits();
+    return returnMulti(rt, {ok_bits});
 }
 
 } // namespace
 
 void registerCoreStdlib(RuntimeState& rt) {
-    rt.setGlobal("print", makeNativeClosure(rt, &luaPrint));
+    rt.setGlobal("print", makeNativeMultiClosure(rt, &luaPrint));
     rt.setGlobal("type", makeNativeClosure(rt, &luaType, 1));
     rt.setGlobal("tostring", makeNativeClosure(rt, &luaToString, 1));
     rt.setGlobal("tonumber", makeNativeClosure(rt, &luaToNumber, 1));
-    rt.setGlobal("assert", makeNativeClosure(rt, &luaAssert, 1));
+    rt.setGlobal("assert", makeNativeMultiClosure(rt, &luaAssert, 1));
     rt.setGlobal("error", makeNativeClosure(rt, &luaError, 1));
-    rt.setGlobal("pcall", makeNativeClosure(rt, &luaPcall, 1));
-    rt.setGlobal("xpcall", makeNativeClosure(rt, &luaXpcall, 2));
-    rt.setGlobal("select", makeNativeClosure(rt, &luaSelect, 1));
+    rt.setGlobal("pcall", makeNativeMultiClosure(rt, &luaPcall, 1));
+    rt.setGlobal("xpcall", makeNativeMultiClosure(rt, &luaXpcall, 2));
+    rt.setGlobal("select", makeNativeMultiClosure(rt, &luaSelect, 1));
     rt.setGlobal("rawget", makeNativeClosure(rt, &luaRawget, 2));
     rt.setGlobal("rawset", makeNativeClosure(rt, &luaRawset, 3));
     rt.setGlobal("rawequal", makeNativeClosure(rt, &luaRawequal, 2));
     rt.setGlobal("rawlen", makeNativeClosure(rt, &luaRawlen, 1));
     rt.setGlobal("getmetatable", makeNativeClosure(rt, &luaGetmetatable, 1));
     rt.setGlobal("setmetatable", makeNativeClosure(rt, &luaSetmetatable, 2));
-    rt.setGlobal("next", makeNativeClosure(rt, &luaNext, 2));
-    rt.setGlobal("pairs", makeNativeClosure(rt, &luaPairs, 1));
-    rt.setGlobal("ipairs", makeNativeClosure(rt, &luaIpairs, 1));
+    rt.setGlobal("next", makeNativeMultiClosure(rt, &luaNext, 2));
+    rt.setGlobal("pairs", makeNativeMultiClosure(rt, &luaPairs, 1));
+    rt.setGlobal("ipairs", makeNativeMultiClosure(rt, &luaIpairs, 1));
     rt.setGlobal("collectgarbage", makeNativeClosure(rt, &luaCollectgarbage, 1));
-    rt.setGlobal("load", makeNativeClosure(rt, &luaLoad, 1));
-    rt.setGlobal("dofile", makeNativeClosure(rt, &luaDofile, 1));
+    rt.setGlobal("load", makeNativeMultiClosure(rt, &luaLoad, 1));
+    rt.setGlobal("dofile", makeNativeMultiClosure(rt, &luaDofile, 1));
     rt.setGlobal("_VERSION", Value(rt.makeStringValue("Lua 5.4")));
     rt.setGlobal("_G", Value::fromTable(rt.envTable()));
 
     LuaTable* coro_tbl = rt.allocTable(0, 8);
     setTableFieldStr(rt, coro_tbl, "create", makeNativeClosure(rt, &luaCoroCreate, 1));
-    setTableFieldStr(rt, coro_tbl, "resume", makeNativeClosure(rt, &luaCoroResume, 1));
-    setTableFieldStr(rt, coro_tbl, "yield", makeNativeClosure(rt, &luaCoroYield, 0));
+    setTableFieldStr(rt, coro_tbl, "resume", makeNativeMultiClosure(rt, &luaCoroResume, 1));
+    setTableFieldStr(rt, coro_tbl, "yield", makeNativeMultiClosure(rt, &luaCoroYield, 0));
     setTableFieldStr(rt, coro_tbl, "wrap", makeNativeClosure(rt, &luaCoroWrap, 1));
     setTableFieldStr(rt, coro_tbl, "status", makeNativeClosure(rt, &luaCoroStatus, 1));
-    setTableFieldStr(rt, coro_tbl, "running", makeNativeClosure(rt, &luaCoroRunning, 0));
+    setTableFieldStr(rt, coro_tbl, "running", makeNativeMultiClosure(rt, &luaCoroRunning, 0));
     setTableFieldStr(rt, coro_tbl, "isyieldable", makeNativeClosure(rt, &luaCoroIsYieldable, 0));
-    setTableFieldStr(rt, coro_tbl, "close", makeNativeClosure(rt, &luaCoroClose, 1));
+    setTableFieldStr(rt, coro_tbl, "close", makeNativeMultiClosure(rt, &luaCoroClose, 1));
     rt.setGlobal("coroutine", Value::fromTable(coro_tbl));
 }
 

@@ -131,4 +131,12 @@ if(BRASSLUA_BUILD_TESTS)
     target_compile_definitions(brasslua_tests PRIVATE BRASSLUA_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
     brasslua_extern_c_may_throw(brasslua_tests)
     add_test(NAME brasslua_unit_and_oracle_tests COMMAND brasslua_tests)
+
+    add_executable(brasslua_fuzz_tests
+        tests/test_diff_fuzz.cpp
+    )
+    target_link_libraries(brasslua_fuzz_tests PRIVATE brasslua)
+    target_compile_definitions(brasslua_fuzz_tests PRIVATE BRASSLUA_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    brasslua_extern_c_may_throw(brasslua_fuzz_tests)
+    add_test(NAME brasslua_diff_fuzz_tests COMMAND brasslua_fuzz_tests)
 endif()

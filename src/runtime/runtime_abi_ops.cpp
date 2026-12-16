@@ -119,6 +119,56 @@ int64_t wrapMul(int64_t x, int64_t y) noexcept {
 
 } // namespace
 
+void closeStackTo(RuntimeState& rt, size_t mark, uint64_t err_val) {
+    auto& stack = getCloseStack(rt);
+    if (stack.size() <= mark) return;
+
+    // Preserve multi-return buffer across __close calls (for `return f()`).
+    const bool had_mret = rt.isMultiRetSet();
+    RuntimeState::RootedValues saved_mret(rt);
+    if (had_mret) {
+        const size_t n = rt.multiRetCount();
+        saved_mret.values.reserve(n);
+        for (size_t i = 0; i < n; ++i) saved_mret.values.push_back(rt.getMultiRet(i));
+    }
+
+    uint64_t cur_err = err_val;
+    bool has_pending_exc = false;
+    std::string pending_msg;
+    Value pending_val = Value::nil();
+    bool pending_has_val = false;
+
+    while (stack.size() > mark) {
+        uint64_t v = stack.back();
+        stack.pop_back();
+        Value mm = lookupMetamethod(rt, Value(v), "__close");
+        if (mm.isNil()) continue;
+        try {
+            brasslua_rt_call_2(mm.rawBits(), v, cur_err);
+        } catch (const LuaRuntimeError& e) {
+            has_pending_exc = true;
+            pending_msg = e.what();
+            pending_val = e.error_value;
+            pending_has_val = e.has_error_value;
+            cur_err = e.has_error_value ? e.error_value.rawBits() : rt.makeStringValue(e.what());
+        } catch (const std::exception& e) {
+            has_pending_exc = true;
+            pending_msg = e.what();
+            pending_val = Value::nil();
+            pending_has_val = false;
+            cur_err = rt.makeStringValue(e.what());
+        }
+    }
+
+    if (has_pending_exc) {
+        if (pending_has_val) throw LuaRuntimeError(pending_msg, pending_val);
+        throw LuaRuntimeError(pending_msg);
+    }
+    if (had_mret) {
+        rt.setMultiRet(saved_mret.values.data(), saved_mret.values.size());
+    }
+}
+
 void throwTypeError(RuntimeState& rt, Value v, const char* op) {
     throw LuaRuntimeError(std::string("attempt to ") + op + " a " + objTypeName(rt, v) + " value");
 }
@@ -161,28 +211,43 @@ uint64_t brasslua_rt_concat(uint64_t a, uint64_t b) {
     return callBinaryMetamethod(rt, a, b, "__concat", BinOpKind::Concat);
 }
 
-int64_t brasslua_rt_obj_len(uint64_t v) {
+uint64_t brasslua_rt_len(uint64_t v) {
     Value val(v);
     if (val.isString()) {
         auto* s = static_cast<const LuaString*>(val.asPointer());
-        return s ? static_cast<int64_t>(s->length) : 0;
-    }
-    if (val.isTable()) {
-        return brasslua_rt_table_len(v);
+        return Value::fromInt64(s ? static_cast<int64_t>(s->length) : 0).rawBits();
     }
     auto& rt = RuntimeState::current();
+    if (val.isTable()) {
+        auto* tbl = static_cast<LuaTable*>(val.asPointer());
+        if (tbl->metatable && (getOrComputeMetatableFlags(rt, tbl->metatable) & kMetaLen) != 0) {
+            Value mm = lookupMetamethod(rt, val, "__len");
+            if (!mm.isNil()) {
+                return brasslua_rt_call_2(mm.rawBits(), v, v);
+            }
+        }
+        return Value::fromInt64(rawTableLength(tbl)).rawBits();
+    }
     if (rt.hostBridge().isHostObject && rt.hostBridge().isHostObject(v) && rt.hostBridge().getProperty) {
         uint64_t len_val = rt.hostBridge().getProperty(v, "length");
         if (Value(len_val).isNumeric()) {
-            return Value(len_val).asInt64();
+            return Value::fromInt64(Value(len_val).asInt64()).rawBits();
         }
     }
     Value mm = lookupMetamethod(rt, val, "__len");
     if (!mm.isNil()) {
-        uint64_t res = brasslua_rt_call_1(mm.rawBits(), v);
-        return Value(res).asInt64();
+        return brasslua_rt_call_2(mm.rawBits(), v, v);
     }
     throwTypeError(rt, val, "get length of");
+}
+
+int64_t brasslua_rt_obj_len(uint64_t v) {
+    uint64_t res = brasslua_rt_len(v);
+    int64_t out = 0;
+    if (!tryNumberToInt64(Value(res), out)) {
+        throw LuaRuntimeError("object length is not an integer");
+    }
+    return out;
 }
 
 uint64_t brasslua_rt_closure_new(void* fn_ptr, void* unboxed_ptr, uint32_t upval_count, uint32_t arity) {
@@ -239,6 +304,25 @@ void brasslua_rt_close_local(uint64_t val) {
     brasslua_rt_call_2(mm.rawBits(), val, kNilBits);
 }
 
+int64_t brasslua_rt_close_mark(void) {
+    return static_cast<int64_t>(getCloseStack(RuntimeState::current()).size());
+}
+
+void brasslua_rt_close_push(uint64_t val) {
+    Value v(val);
+    if (!v.isTruthy()) return;
+    auto& rt = RuntimeState::current();
+    if (lookupMetamethod(rt, v, "__close").isNil()) {
+        throw LuaRuntimeError("variable <close> has no '__close' metamethod");
+    }
+    getCloseStack(rt).push_back(val);
+}
+
+void brasslua_rt_close_to(int64_t mark, uint64_t err_val) {
+    if (mark < 0) mark = 0;
+    closeStackTo(RuntimeState::current(), static_cast<size_t>(mark), err_val);
+}
+
 #if defined(_MSC_VER)
 #define BRASSLUA_NOINLINE __declspec(noinline)
 #else
@@ -257,13 +341,13 @@ static BRASSLUA_NOINLINE uint64_t callNonFunctionSlow(
     }
     Value mm = lookupMetamethod(rt, Value(callee), "__call");
     if (!mm.isNil()) {
-        std::vector<uint64_t> full_args;
-        full_args.reserve(static_cast<size_t>(nargs) + 1);
-        full_args.push_back(callee);
+        RuntimeState::RootedValues full_args(rt);
+        full_args.values.reserve(static_cast<size_t>(nargs) + 1);
+        full_args.values.push_back(callee);
         for (int64_t i = 0; i < nargs; ++i) {
-            full_args.push_back(args[i]);
+            full_args.values.push_back(args[i]);
         }
-        return brasslua_rt_call(mm.rawBits(), full_args.data(), nargs + 1);
+        return brasslua_rt_call(mm.rawBits(), full_args.values.data(), nargs + 1);
     }
     throwTypeError(rt, Value(callee), "call");
 }
@@ -276,7 +360,7 @@ uint64_t brasslua_rt_call(uint64_t callee, const uint64_t* args, int64_t nargs) 
         if (cl && cl->fn) {
             rt.clearMultiRet();
             uint64_t r0 = cl->fn(cl, args, nargs);
-            if (!rt.isMultiRetSet()) {
+            if ((cl->arity & kClosureSingleRet) != 0 || !rt.isMultiRetSet()) {
                 rt.setSingleRet(r0);
             }
             return r0;
@@ -293,7 +377,7 @@ uint64_t brasslua_rt_call_0(uint64_t callee) {
         if (cl && cl->fn) {
             rt.clearMultiRet();
             uint64_t r0 = cl->fn(cl, nullptr, 0);
-            if (!rt.isMultiRetSet()) {
+            if ((cl->arity & kClosureSingleRet) != 0 || !rt.isMultiRetSet()) {
                 rt.setSingleRet(r0);
             }
             return r0;
@@ -310,7 +394,7 @@ uint64_t brasslua_rt_call_1(uint64_t callee, uint64_t a0) {
         if (cl && cl->fn) {
             rt.clearMultiRet();
             uint64_t r0 = cl->fn(cl, &a0, 1);
-            if (!rt.isMultiRetSet()) {
+            if ((cl->arity & kClosureSingleRet) != 0 || !rt.isMultiRetSet()) {
                 rt.setSingleRet(r0);
             }
             return r0;
@@ -328,7 +412,7 @@ uint64_t brasslua_rt_call_2(uint64_t callee, uint64_t a0, uint64_t a1) {
         if (cl && cl->fn) {
             rt.clearMultiRet();
             uint64_t r0 = cl->fn(cl, args, 2);
-            if (!rt.isMultiRetSet()) {
+            if ((cl->arity & kClosureSingleRet) != 0 || !rt.isMultiRetSet()) {
                 rt.setSingleRet(r0);
             }
             return r0;
@@ -346,7 +430,7 @@ uint64_t brasslua_rt_call_3(uint64_t callee, uint64_t a0, uint64_t a1, uint64_t 
         if (cl && cl->fn) {
             rt.clearMultiRet();
             uint64_t r0 = cl->fn(cl, args, 3);
-            if (!rt.isMultiRetSet()) {
+            if ((cl->arity & kClosureSingleRet) != 0 || !rt.isMultiRetSet()) {
                 rt.setSingleRet(r0);
             }
             return r0;
@@ -364,7 +448,7 @@ uint64_t brasslua_rt_call_4(uint64_t callee, uint64_t a0, uint64_t a1, uint64_t 
         if (cl && cl->fn) {
             rt.clearMultiRet();
             uint64_t r0 = cl->fn(cl, args, 4);
-            if (!rt.isMultiRetSet()) {
+            if ((cl->arity & kClosureSingleRet) != 0 || !rt.isMultiRetSet()) {
                 rt.setSingleRet(r0);
             }
             return r0;
@@ -379,11 +463,11 @@ uint64_t brasslua_rt_call_multiret(uint64_t callee, const uint64_t* prefix_args,
     size_t pcount = prefix_count > 0 ? static_cast<size_t>(prefix_count) : 0;
     size_t total = pcount + tail.size();
     uint64_t stack_buf[16];
-    std::vector<uint64_t> heap_buf;
+    RuntimeState::RootedValues heap_buf(rt);
     uint64_t* full_args = stack_buf;
     if (total > 16) {
-        heap_buf.resize(total);
-        full_args = heap_buf.data();
+        heap_buf.values.resize(total);
+        full_args = heap_buf.values.data();
     }
     for (size_t i = 0; i < pcount; ++i) {
         full_args[i] = prefix_args[i];
@@ -427,11 +511,11 @@ uint64_t brasslua_rt_call_method_multiret(uint64_t obj, uint64_t method_key,
     size_t pcount = prefix_count > 0 ? static_cast<size_t>(prefix_count) : 0;
     size_t total = pcount + tail_count;
     uint64_t stack_buf[16];
-    std::vector<uint64_t> heap_buf;
+    RuntimeState::RootedValues heap_buf(rt);
     uint64_t* full_args = stack_buf;
     if (total > 16) {
-        heap_buf.resize(total);
-        full_args = heap_buf.data();
+        heap_buf.values.resize(total);
+        full_args = heap_buf.values.data();
     }
     for (size_t i = 0; i < pcount; ++i) {
         full_args[i] = prefix_args[i];
@@ -660,14 +744,14 @@ uint64_t brasslua_rt_unm(uint64_t a) {
     auto& rt = RuntimeState::current();
     Value mm = lookupMetamethod(rt, va, "__unm");
     if (!mm.isNil()) {
-        return brasslua_rt_call_1(mm.rawBits(), a);
+        return brasslua_rt_call_2(mm.rawBits(), a, a);
     }
     throwBinOpError(rt, va, va, BinOpKind::Arith);
 }
 
 uint64_t brasslua_rt_band(uint64_t a, uint64_t b) {
     int64_t ia = 0, ib = 0;
-    if (tryCoerceToInt64(Value(a), ia) && tryCoerceToInt64(Value(b), ib)) {
+    if (tryNumberToInt64(Value(a), ia) && tryNumberToInt64(Value(b), ib)) {
         return Value::fromInt64(ia & ib).rawBits();
     }
     return callBinaryMetamethod(RuntimeState::current(), a, b, "__band", BinOpKind::Bitwise);
@@ -675,7 +759,7 @@ uint64_t brasslua_rt_band(uint64_t a, uint64_t b) {
 
 uint64_t brasslua_rt_bor(uint64_t a, uint64_t b) {
     int64_t ia = 0, ib = 0;
-    if (tryCoerceToInt64(Value(a), ia) && tryCoerceToInt64(Value(b), ib)) {
+    if (tryNumberToInt64(Value(a), ia) && tryNumberToInt64(Value(b), ib)) {
         return Value::fromInt64(ia | ib).rawBits();
     }
     return callBinaryMetamethod(RuntimeState::current(), a, b, "__bor", BinOpKind::Bitwise);
@@ -683,7 +767,7 @@ uint64_t brasslua_rt_bor(uint64_t a, uint64_t b) {
 
 uint64_t brasslua_rt_bxor(uint64_t a, uint64_t b) {
     int64_t ia = 0, ib = 0;
-    if (tryCoerceToInt64(Value(a), ia) && tryCoerceToInt64(Value(b), ib)) {
+    if (tryNumberToInt64(Value(a), ia) && tryNumberToInt64(Value(b), ib)) {
         return Value::fromInt64(ia ^ ib).rawBits();
     }
     return callBinaryMetamethod(RuntimeState::current(), a, b, "__bxor", BinOpKind::Bitwise);
@@ -691,13 +775,13 @@ uint64_t brasslua_rt_bxor(uint64_t a, uint64_t b) {
 
 uint64_t brasslua_rt_bnot(uint64_t a) {
     int64_t ia = 0;
-    if (tryCoerceToInt64(Value(a), ia)) {
+    if (tryNumberToInt64(Value(a), ia)) {
         return Value::fromInt64(~ia).rawBits();
     }
     auto& rt = RuntimeState::current();
     Value mm = lookupMetamethod(rt, Value(a), "__bnot");
     if (!mm.isNil()) {
-        return brasslua_rt_call_1(mm.rawBits(), a);
+        return brasslua_rt_call_2(mm.rawBits(), a, a);
     }
     throwBinOpError(rt, Value(a), Value(a), BinOpKind::Bitwise);
 }
@@ -714,7 +798,7 @@ static int64_t luaShiftLeft(int64_t x, int64_t y) noexcept {
 
 uint64_t brasslua_rt_shl(uint64_t a, uint64_t b) {
     int64_t ia = 0, ib = 0;
-    if (tryCoerceToInt64(Value(a), ia) && tryCoerceToInt64(Value(b), ib)) {
+    if (tryNumberToInt64(Value(a), ia) && tryNumberToInt64(Value(b), ib)) {
         return Value::fromInt64(luaShiftLeft(ia, ib)).rawBits();
     }
     return callBinaryMetamethod(RuntimeState::current(), a, b, "__shl", BinOpKind::Bitwise);
@@ -722,7 +806,7 @@ uint64_t brasslua_rt_shl(uint64_t a, uint64_t b) {
 
 uint64_t brasslua_rt_shr(uint64_t a, uint64_t b) {
     int64_t ia = 0, ib = 0;
-    if (tryCoerceToInt64(Value(a), ia) && tryCoerceToInt64(Value(b), ib)) {
+    if (tryNumberToInt64(Value(a), ia) && tryNumberToInt64(Value(b), ib)) {
         int64_t neg_b = (ib == std::numeric_limits<int64_t>::min()) ? 64 : -ib;
         return Value::fromInt64(luaShiftLeft(ia, neg_b)).rawBits();
     }
@@ -830,6 +914,13 @@ int32_t brasslua_rt_le(uint64_t a, uint64_t b) {
     if (!mm.isNil()) {
         uint64_t res = brasslua_rt_call_2(mm.rawBits(), a, b);
         return Value(res).isTruthy() ? 1 : 0;
+    }
+    // Lua 5.4 fallback: a <= b is `not (b < a)` via __lt
+    Value lt_mm = lookupMetamethod(rt, va, "__lt");
+    if (lt_mm.isNil()) lt_mm = lookupMetamethod(rt, vb, "__lt");
+    if (!lt_mm.isNil()) {
+        uint64_t res = brasslua_rt_call_2(lt_mm.rawBits(), b, a);
+        return Value(res).isTruthy() ? 0 : 1;
     }
     throwOrderError(rt, va, vb);
 }

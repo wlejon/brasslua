@@ -112,11 +112,9 @@ MirValue MirModuleLowerer::lowerIndexLoad(FunctionBuildState& st, const IndexExp
     return MirValue{res, Rep::Boxed};
 }
 
-void MirModuleLowerer::lowerIndexStore(FunctionBuildState& st, const IndexExpr& idx_expr, MirValue rhs) {
+void MirModuleLowerer::emitIndexStoreValues(FunctionBuildState& st, const IndexExpr& idx_expr,
+                                            BValue* tbl_bits, MirValue key_mv, MirValue rhs) {
     auto& b = st.builder;
-    MirValue tbl_mv = lowerExpr(st, *idx_expr.table);
-    BValue* tbl_bits = emitBox(st, tbl_mv);
-    MirValue key_mv = lowerExpr(st, *idx_expr.index);
 
     BValue* val_bits = emitBox(st, rhs);
     BasicBlock* key_any_bb = nullptr;
@@ -173,6 +171,13 @@ void MirModuleLowerer::lowerIndexStore(FunctionBuildState& st, const IndexExpr& 
 
     if (!key_bits) key_bits = emitBox(st, key_mv);
     b.build_call("brasslua_rt_table_set", Type::i64(), {tbl_bits, key_bits, val_bits});
+}
+
+void MirModuleLowerer::lowerIndexStore(FunctionBuildState& st, const IndexExpr& idx_expr, MirValue rhs) {
+    MirValue tbl_mv = lowerExpr(st, *idx_expr.table);
+    BValue* tbl_bits = emitBox(st, tbl_mv);
+    MirValue key_mv = lowerExpr(st, *idx_expr.index);
+    emitIndexStoreValues(st, idx_expr, tbl_bits, key_mv, rhs);
 }
 
 BValue* MirModuleLowerer::emitStringConst(FunctionBuildState& st, uint32_t intern_id) {
@@ -273,23 +278,24 @@ void MirModuleLowerer::emitFieldProbe(FunctionBuildState& st, BValue* obj_bits, 
     BValue* val = tagLoad(b.build_load(Type::i64(), found_bb->param(0), 8), kAliasHashElem);
     b.build_br_if(b.build_ne(val, nil_c), hit_bb, {val}, absent_bb, {});
 
-    // Absent: nil from a table with no __index, a table __index's value, or
+    // Absent: nil from a table with no metatable, a table __index's value, or
     // the runtime's answer (another __index, a coroutine or userdata).
     b.position_at_end(absent_bb);
     BValue* flags = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags))),
                             kAliasTableHeader, true);
     BValue* zero32 = b.build_iconst_i32(0);
-    BValue* has_index = b.build_ne(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaIndex))), zero32);
+    BValue* has_mt = b.build_ne(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaHasMetatable))),
+                                zero32);
     BasicBlock* index_bb = through_index ? st.newBlock("fld_index") : miss_bb;
     if (nil_is_hit) {
         BasicBlock* plain_bb = st.newBlock("fld_absent_plain");
-        b.build_br_if(has_index, index_bb, plain_bb);
+        b.build_br_if(has_mt, index_bb, plain_bb);
         b.position_at_end(plain_bb);
         BValue* non_table = b.build_ne(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaNonTable))),
                                        zero32);
         b.build_br_if(non_table, miss_bb, {}, hit_bb, {nil_c});
     } else {
-        b.build_br_if(has_index, index_bb, miss_bb);
+        b.build_br_if(has_mt, index_bb, miss_bb);
     }
     if (!through_index) return;
 
@@ -298,9 +304,18 @@ void MirModuleLowerer::emitFieldProbe(FunctionBuildState& st, BValue* obj_bits, 
     BValue* mt = b.build_load(Type::i64(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, metatable)));
     BValue* mt_flags = b.build_load(Type::i32(), mt, static_cast<int32_t>(offsetof(LuaTable, cached_mt_flags)));
     BValue* valid = b.build_ne(b.build_and(mt_flags, b.build_iconst_i32(static_cast<int32_t>(kMetaCacheValid))),
-                               b.build_iconst_i32(0));
+                               zero32);
+    BasicBlock* valid_bb = st.newBlock("fld_mt_valid");
+    b.build_br_if(valid, valid_bb, miss_bb);
+    b.position_at_end(valid_bb);
+    BValue* mt_has_index = b.build_ne(b.build_and(mt_flags, b.build_iconst_i32(static_cast<int32_t>(kMetaIndex))),
+                                      zero32);
     BasicBlock* cached_bb = st.newBlock("fld_index_cached");
-    b.build_br_if(valid, cached_bb, miss_bb);
+    if (nil_is_hit) {
+        b.build_br_if(mt_has_index, cached_bb, {}, hit_bb, {nil_c});
+    } else {
+        b.build_br_if(mt_has_index, cached_bb, miss_bb);
+    }
     b.position_at_end(cached_bb);
     BValue* index_mm = b.build_load(Type::i64(), mt, static_cast<int32_t>(offsetof(LuaTable, cached_index_mm)));
     BValue* idx_ptr = emitTableCheck(st, index_mm, miss_bb);
@@ -343,10 +358,10 @@ void MirModuleLowerer::emitFieldSet(FunctionBuildState& st, BValue* obj_bits, ui
         BValue* old_val = tagLoad(b.build_load(Type::i64(), entry, 8), kAliasHashElem);
         BValue* flags = tagLoad(b.build_load(Type::i32(), tbl_ptr, static_cast<int32_t>(offsetof(LuaTable, flags))),
                                 kAliasTableHeader, true);
-        BValue* no_newindex = b.build_eq(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaNewIndex))),
-                                         b.build_iconst_i32(0));
+        BValue* no_mt = b.build_eq(b.build_and(flags, b.build_iconst_i32(static_cast<int32_t>(kMetaHasMetatable))),
+                                   b.build_iconst_i32(0));
         BasicBlock* fast_bb = st.newBlock("fld_st_fast");
-        b.build_br_if(b.build_or(b.build_ne(old_val, nil_c), no_newindex), fast_bb, slow_bb);
+        b.build_br_if(b.build_or(b.build_ne(old_val, nil_c), no_mt), fast_bb, slow_bb);
         b.position_at_end(fast_bb);
         b.build_store(Type::i64(), entry, 8, val_bits);
         tagLastStore(b, kAliasHashElem);

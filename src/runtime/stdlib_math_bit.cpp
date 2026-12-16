@@ -18,7 +18,7 @@ std::mt19937_64& rngEngine() {
 }
 
 double argDouble(const uint64_t* args, int64_t nargs, int64_t idx) {
-    if (idx >= nargs) return 0.0;
+    if (idx >= nargs) throw LuaRuntimeError("bad argument to math function (number expected, got no value)");
     double d = 0.0;
     if (tryCoerceToDouble(Value(args[idx]), d)) return d;
     throw LuaRuntimeError("bad argument to math function (number expected)");
@@ -32,7 +32,9 @@ int32_t argBit32(const uint64_t* args, int64_t nargs, int64_t idx) {
     }
     double d = 0.0;
     if (tryCoerceToDouble(v, d)) {
-        int64_t iv = static_cast<int64_t>(d);
+        if (!std::isfinite(d)) return 0;
+        double m = std::fmod(d, 4294967296.0);
+        int64_t iv = static_cast<int64_t>(m);
         return static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(iv)));
     }
     throw LuaRuntimeError("bad argument to bit function (number expected)");
@@ -329,9 +331,8 @@ uint64_t bitTohex(void* /*cl*/, const uint64_t* args, int64_t nargs) {
     uint32_t x = static_cast<uint32_t>(argBit32(args, nargs, 0));
     int32_t n = nargs >= 2 ? argBit32(args, nargs, 1) : 8;
     bool upper = n < 0;
-    int32_t digits = upper ? -n : n;
-    if (digits < 1) digits = 1;
-    if (digits > 8) digits = 8;
+    uint32_t udigits = upper ? (0u - static_cast<uint32_t>(n)) : static_cast<uint32_t>(n);
+    int32_t digits = udigits < 1u ? 1 : (udigits > 8u ? 8 : static_cast<int32_t>(udigits));
     const char* hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     char buf[9];
     for (int32_t i = digits - 1; i >= 0; --i) {
@@ -404,7 +405,7 @@ void registerMathAndBitStdlib(RuntimeState& rt) {
     put(math_tbl, "math", "log", makeNativeClosure(rt, &mathLog, 1));
     put(math_tbl, "math", "log10", makeNativeClosure(rt, &mathLog10, 1));
     put(math_tbl, "math", "fmod", makeNativeClosure(rt, &mathFmod, 2));
-    put(math_tbl, "math", "modf", makeNativeClosure(rt, &mathModf, 1));
+    put(math_tbl, "math", "modf", makeNativeMultiClosure(rt, &mathModf, 1));
     put(math_tbl, "math", "deg", makeNativeClosure(rt, &mathDeg, 1));
     put(math_tbl, "math", "rad", makeNativeClosure(rt, &mathRad, 1));
     put(math_tbl, "math", "min", makeNativeClosure(rt, &mathMin, 1));

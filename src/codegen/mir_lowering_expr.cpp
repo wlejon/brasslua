@@ -346,29 +346,36 @@ MirValue MirModuleLowerer::lowerBinaryExpr(FunctionBuildState& st, const BinaryE
         return MirValue{b.build_call("brasslua_rt_concat", Type::i64(), {la, rb}), Rep::Boxed};
     }
 
-    // Bitwise operators: inline i64 when both operands are unboxed numeric or inferred Int64
+    // Bitwise operators: inline i64 ONLY when both operands are known Int64
     if (bin.op == BinOp::Band || bin.op == BinOp::Bor || bin.op == BinOp::Bxor ||
         bin.op == BinOp::Shl || bin.op == BinOp::Shr) {
-        bool lhs_num = lhs.rep != Rep::Boxed || bin.lhs->inferred_type == InferredType::Int64;
-        bool rhs_num = rhs.rep != Rep::Boxed || bin.rhs->inferred_type == InferredType::Int64;
-        if (lhs_num && rhs_num) {
+        bool lhs_int = lhs.rep == Rep::Int64 || (lhs.rep == Rep::Boxed && bin.lhs->inferred_type == InferredType::Int64);
+        bool rhs_int = rhs.rep == Rep::Int64 || (rhs.rep == Rep::Boxed && bin.rhs->inferred_type == InferredType::Int64);
+        if (lhs_int && rhs_int) {
             BValue* li = emitUnboxInt64(st, lhs);
             BValue* ri = emitUnboxInt64(st, rhs);
             switch (bin.op) {
                 case BinOp::Band: return MirValue{b.build_and(li, ri), Rep::Int64};
                 case BinOp::Bor:  return MirValue{b.build_or(li, ri), Rep::Int64};
                 case BinOp::Bxor: return MirValue{b.build_xor(li, ri), Rep::Int64};
-                case BinOp::Shl: {
-                    BValue* in_range = b.build_ult(ri, b.build_iconst_i64(64));
-                    BValue* sh = b.build_shl(li, b.build_and(ri, b.build_iconst_i64(63)));
-                    BValue* res = b.build_select(in_range, sh, b.build_iconst_i64(0));
-                    return MirValue{res, Rep::Int64};
-                }
+                case BinOp::Shl:
                 case BinOp::Shr: {
-                    BValue* in_range = b.build_ult(ri, b.build_iconst_i64(64));
-                    BValue* sh = b.build_lshr(li, b.build_and(ri, b.build_iconst_i64(63)));
-                    BValue* res = b.build_select(in_range, sh, b.build_iconst_i64(0));
-                    return MirValue{res, Rep::Int64};
+                    BValue* zero = b.build_iconst_i64(0);
+                    BValue* c64 = b.build_iconst_i64(64);
+                    BValue* c63 = b.build_iconst_i64(63);
+                    BValue* neg_ri = b.build_sub(zero, ri);
+                    BValue* is_pos = b.build_sge(ri, zero);
+                    BValue* pos_ok = b.build_ult(ri, c64);
+                    BValue* neg_ok = b.build_ult(neg_ri, c64);
+                    BValue* pos_sh = bin.op == BinOp::Shl
+                        ? b.build_shl(li, b.build_and(ri, c63))
+                        : b.build_lshr(li, b.build_and(ri, c63));
+                    BValue* neg_sh = bin.op == BinOp::Shl
+                        ? b.build_lshr(li, b.build_and(neg_ri, c63))
+                        : b.build_shl(li, b.build_and(neg_ri, c63));
+                    BValue* pos_res = b.build_select(pos_ok, pos_sh, zero);
+                    BValue* neg_res = b.build_select(neg_ok, neg_sh, zero);
+                    return MirValue{b.build_select(is_pos, pos_res, neg_res), Rep::Int64};
                 }
                 default: break;
             }
@@ -843,8 +850,8 @@ MirValue MirModuleLowerer::lowerExpr(FunctionBuildState& st, const Expr& expr) {
                     }
                     case UnOp::Len: {
                         BValue* boxed = emitBox(st, op_v);
-                        BValue* len_i64 = b.build_call("brasslua_rt_obj_len", Type::i64(), {boxed});
-                        return MirValue{len_i64, Rep::Int64};
+                        BValue* len_v = b.build_call("brasslua_rt_len", Type::i64(), {boxed});
+                        return MirValue{len_v, Rep::Boxed};
                     }
                     case UnOp::Bnot: {
                         if (op_v.rep == Rep::Int64) {
