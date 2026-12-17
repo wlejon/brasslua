@@ -209,6 +209,54 @@ int runRuntimeJitTests() {
         EXPECT_TRUE(ok && out == "inside,closed:B,closed:A\n", "Lua 5.4 <close> locals close in reverse order");
     }
 
+    // 5b. A suspended coroutine's <close> values are its own: the resumer's
+    // block ending closes only the resumer's (one shared stack closed B here,
+    // while the coroutine still held it), and closing the coroutine closes B.
+    {
+        bool ok = false;
+        std::string out = runAndCapture(R"(
+            local log = {}
+            local function closer(name)
+                return setmetatable({}, { __close = function() table.insert(log, "closed:" .. name) end })
+            end
+            local co
+            do
+                local a <close> = closer("A")
+                co = coroutine.create(function()
+                    local b <close> = closer("B")
+                    coroutine.yield()
+                    table.insert(log, "resumed")
+                end)
+                coroutine.resume(co)
+                table.insert(log, "block-end")
+            end
+            table.insert(log, "after-block")
+            coroutine.resume(co)
+            print(table.concat(log, ","))
+        )", ok);
+        EXPECT_TRUE(ok && out == "block-end,closed:A,after-block,resumed,closed:B\n",
+                    "a suspended coroutine keeps its <close> values while the resumer closes its own: " + out);
+    }
+    {
+        bool ok = false;
+        std::string out = runAndCapture(R"(
+            local log = {}
+            local co = coroutine.create(function()
+                local b <close> = setmetatable({}, { __close = function() table.insert(log, "closed:B") end })
+                coroutine.yield()
+            end)
+            coroutine.resume(co)
+            do
+                local a <close> = setmetatable({}, { __close = function() table.insert(log, "closed:A") end })
+            end
+            table.insert(log, "closing")
+            coroutine.close(co)
+            print(table.concat(log, ","))
+        )", ok);
+        EXPECT_TRUE(ok && out == "closed:A,closing,closed:B\n",
+                    "coroutine.close closes the coroutine's own <close> values: " + out);
+    }
+
     // 6. AOT Object File Compilation
     {
         std::string obj_path = (std::filesystem::temp_directory_path() / "brasslua_aot_test.o").string();

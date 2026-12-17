@@ -923,7 +923,16 @@ void setRunningCoroutine(RuntimeState& rt, LuaCoroutine* co) noexcept {
 }
 
 std::vector<uint64_t>& getCloseStack(RuntimeState& rt) noexcept {
-    return rt.impl()->close_stack;
+    // The running coroutine's own stack; the main thread's is the runtime's.
+    // Marks are positions in one of these, taken and used on the same thread
+    // of control, so a coroutine suspended with values pending keeps them
+    // while its resumer opens and closes blocks of its own.
+    auto* impl = rt.impl();
+    LuaCoroutine* co = impl->running_coroutine;
+    if (co && co != impl->main_thread) {
+        if (std::vector<uint64_t>* own = coroutineCloseStack(co)) return *own;
+    }
+    return impl->close_stack;
 }
 
 LuaCoroutine* getMainThread(RuntimeState& rt) {

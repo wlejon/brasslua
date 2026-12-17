@@ -100,6 +100,9 @@ bool tryCoerceToInt64(Value v, int64_t& out) noexcept;
 bool tryNumberToInt64(Value v, int64_t& out) noexcept;
 std::vector<uint64_t>& getCloseStack(RuntimeState& rt) noexcept;
 void closeStackTo(RuntimeState& rt, size_t mark, uint64_t err_val);
+// A coroutine's own <close> stack (stdlib_core.cpp), or null when it has no
+// context yet. getCloseStack answers it while that coroutine runs.
+std::vector<uint64_t>* coroutineCloseStack(LuaCoroutine* co) noexcept;
 // luaG_typeerror: "attempt to <op> a <type> value", a table's or
 // userdata's __name its type.
 [[noreturn]] void throwTypeError(RuntimeState& rt, Value v, const char* op);

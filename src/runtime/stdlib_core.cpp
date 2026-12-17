@@ -38,6 +38,11 @@ struct CoroutineContext {
     // Set by coroutine.close: the suspended yield the coroutine resumes in
     // throws CoroutineUnwind instead of returning.
     bool closing = false;
+    // This coroutine's pending <close> values (getCloseStack while it runs).
+    // Each coroutine has its own: with one stack for the runtime, a block
+    // ending on the resumer closed what a suspended coroutine had pushed
+    // above it, and an abandoned coroutine's values stayed rooted for good.
+    std::vector<uint64_t> close_stack;
 
     LuaCoroutine* coroutine() const noexcept { return static_cast<LuaCoroutine*>(self.asPointer()); }
 };
@@ -55,6 +60,9 @@ void traceCoroutineContext(void* ctx_ptr, void* tracer_ptr) {
     }
     t.visit(reinterpret_cast<uint64_t*>(&ctx->self));
     t.visit(reinterpret_cast<uint64_t*>(&ctx->error_val));
+    for (uint64_t& cv : ctx->close_stack) {
+        t.visit(&cv);
+    }
 }
 
 // The fiber's entry: the coroutine's body, with everything it can throw
@@ -134,6 +142,14 @@ void coroutineEntry(void* arg) {
     }
     ctx->coroutine()->status = CoroutineStatus::Dead;
 }
+
+} // namespace
+
+std::vector<uint64_t>* coroutineCloseStack(LuaCoroutine* co) noexcept {
+    return co && co->ctx_state ? &static_cast<CoroutineContext*>(co->ctx_state)->close_stack : nullptr;
+}
+
+namespace {
 
 CoroutineContext* contextOf(RuntimeState& rt, LuaCoroutine* co) {
     if (!co->ctx_state) {
