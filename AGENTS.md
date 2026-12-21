@@ -1,4 +1,4 @@
-# AGENTS.md — brasslua
+# brasslua: Agent Instructions
 
 ## Role & Boundaries
 
@@ -30,11 +30,12 @@ Oracle tests in `brasslua_tests` automatically diff against `lua5.4` and `luajit
 
 | Option / Target | Default / Type | Purpose |
 |---|---|---|
-| `BRASSLUA_BUILD_TESTS` | `ON` (top-level) | Builds the test executable and registers its CTest suite |
+| `BRASSLUA_BUILD_TESTS` | `ON` (top-level) | Builds the test executables and registers their CTest suites |
 | `BRO_COMPILE_JOBS` / `BRO_LINK_JOBS` | `4` / `2` (top-level) | Ninja `JOB_POOLS` capping parallel compile and link memory |
 | `brasslua` (`brasslua::brasslua`) | Static lib | Core Lua 5.4 compiler, MIR lowering, and runtime |
 | `brasslua_cli` (`OUTPUT_NAME brasslua`) | Executable | Standalone CLI runner and AOT compiler |
 | `brasslua_tests` | Executable | CTest `brasslua_unit_and_oracle_tests` (unit + Lua 5.4/LuaJIT oracle) |
+| `brasslua_fuzz_tests` | Executable | CTest `brasslua_diff_fuzz_tests` (cross-tier, AOT, and parser fuzzing) |
 
 ## Repository Layout
 
@@ -46,7 +47,7 @@ src/sema/           AST walk, symbol resolution, type/shape inference
 src/codegen/        Brass MIR lowering (mir_lowering*.cpp) and tiered JIT/AOT runner
 src/runtime/        GC heap integration, runtime ABI, pattern engine, Lua 5.4 stdlib
 src/cli/            CLI entry point (main.cpp)
-tests/              Unit and oracle tests
+tests/              Unit, Lua 5.4/LuaJIT oracle, and differential fuzz tests
 benchmarks/         16-workload comparison harness (run_benchmarks.sh)
 ```
 

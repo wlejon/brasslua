@@ -44,8 +44,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-- `BRASSLUA_BUILD_TESTS` (default `ON` when top-level): builds the `brasslua_tests` executable (registered in CTest as `brasslua_unit_and_oracle_tests`).
-- Differential oracle tests (`test_luajit_oracle`) compare output against `lua5.4` and `luajit` when found on `PATH` (skipped otherwise).
+- `BRASSLUA_BUILD_TESTS` (default `ON` when top-level): builds `brasslua_tests` (CTest `brasslua_unit_and_oracle_tests`) and `brasslua_fuzz_tests` (CTest `brasslua_diff_fuzz_tests`).
+- Differential oracle tests (`test_luajit_oracle`) and fuzz tests (`test_diff_fuzz`) compare output against `lua5.4` and `luajit` when found on `PATH` (skipped otherwise).
 - Benchmarks: `bash benchmarks/run_benchmarks.sh [path/to/brasslua]` compares 16 workloads against `luajit` and `lua5.4`.
 
 ## CLI
